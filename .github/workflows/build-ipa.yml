@@ -1,0 +1,110 @@
+# .github/workflows/build-ipa.yml
+# Builds an UNSIGNED Liberty Pro Max .ipa (iPhone/iPad, arm64) for LiveContainer.
+# Use a PRIVATE repo: it holds your encrypted GTAIV.exe and produces code derived from it.
+#
+# One-time setup:
+#   1. Put GTAIV.7z (your GTAIV.exe 1.0.8.0, 7-Zip, AES-256 password, header encryption on)
+#      in the root of this repo.
+#   2. Repo Settings > Secrets and variables > Actions > New secret: GTAIV_PASS = that password.
+#   3. Actions tab > "Build Liberty Pro Max IPA" > Run workflow.
+#   4. Download the artifact "LibertyProMax-ipa" when it finishes.
+name: Build Liberty Pro Max IPA
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Upstream branch, tag or commit of Awis13/liberty-pro-max"
+        default: main
+
+jobs:
+  build:
+    runs-on: macos-15          # Apple silicon
+    timeout-minutes: 240
+    env:
+      BUNDLE_ID: io.github.libertypromax
+    steps:
+      - name: Checkout this repo (holds GTAIV.7z)
+        uses: actions/checkout@v4
+
+      - name: Fetch upstream source
+        run: |
+          mkdir lpm && cd lpm
+          git init -q
+          git remote add origin https://github.com/Awis13/liberty-pro-max.git
+          git fetch --depth 1 origin "${{ inputs.ref }}"
+          git checkout -q FETCH_HEAD
+          git log -1 --oneline
+
+      - name: Build tools
+        run: |
+          xcode-select -p; xcodebuild -version
+          brew install cmake ninja sdl3 ffmpeg llvm@22 glslang spirv-cross sevenzip
+
+      - name: Unpack your GTAIV.exe
+        env:
+          GTAIV_PASS: ${{ secrets.GTAIV_PASS }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/game"
+          7zz x -p"$GTAIV_PASS" -o"$RUNNER_TEMP/game" GTAIV.7z
+          exe=$(find "$RUNNER_TEMP/game" -name GTAIV.exe | head -1)
+          [ -n "$exe" ] || { echo "no GTAIV.exe inside GTAIV.7z"; exit 1; }
+          echo "GTAIV_GAME_DIR=$(dirname "$exe")" >> "$GITHUB_ENV"
+          shasum -a 256 "$exe"   # must be 3d90e7c5...fbfd0f
+
+      - name: x86recomp (pinned by upstream)
+        working-directory: lpm
+        run: |
+          git clone --branch liberty https://github.com/Awis13/x86recomp vendor/x86recomp
+          git -C vendor/x86recomp checkout "$(cut -d' ' -f2 X86RECOMP)"
+
+      - name: Lifter (Mac build, first pass)
+        working-directory: lpm
+        run: |
+          cmake --preset release
+          # Only the lifter is needed here; fall back to the full build if the target name differs.
+          cmake --build --preset release --target recomp_lift || cmake --build --preset release
+
+      - name: Translate GTAIV.exe to C++
+        working-directory: lpm
+        run: tools/lift.sh
+
+      - name: iOS libraries (SDL3, FFmpeg, glslang, SPIRV-Cross)
+        working-directory: lpm
+        run: PLATFORMS=ios zsh tools/apple_deps.sh
+
+      - name: Build the game for iOS
+        working-directory: lpm
+        run: |
+          cmake --preset iphoneos
+          cmake --build --preset iphoneos
+
+      - name: Package unsigned IPA
+        working-directory: lpm
+        run: |
+          B=out/apple/build-ios
+          P=out/apple/prefix-ios
+          app=out/ipa/Payload/LibertyProMax.app
+          rm -rf out/ipa && mkdir -p "$app/Frameworks"
+          rsync -a --exclude Frameworks "$B/gtaiv.app/" "$app/"
+          rsync -a "$B"/x86recomp/librecomp_*.dylib "$P/lib/libSDL3.0.dylib" "$app/Frameworks/"
+          # every dylib must be an iOS build
+          for d in "$app"/Frameworks/*.dylib; do
+            have=$(vtool -show-build "$d" | awk '/platform/ {print $2; exit}')
+            [ "$have" = IOS ] || { echo "$d is built for $have"; exit 1; }
+          done
+          /usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier $BUNDLE_ID" "$app/Info.plist" ||
+            /usr/libexec/PlistBuddy -c "Add :CFBundleIdentifier string $BUNDLE_ID" "$app/Info.plist"
+          # ad-hoc signature only; LiveContainer re-signs on its own
+          for d in "$app"/Frameworks/*.dylib; do codesign --force --sign - "$d"; done
+          codesign --force --sign - "$app"
+          (cd out/ipa && zip -qry LibertyProMax-unsigned.ipa Payload)
+          ls -lh out/ipa/LibertyProMax-unsigned.ipa
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: LibertyProMax-ipa
+          path: lpm/out/ipa/LibertyProMax-unsigned.ipa
+          retention-days: 7
+          if-no-files-found: error
