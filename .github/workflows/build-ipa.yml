@@ -73,6 +73,17 @@ jobs:
           git clone --branch liberty https://github.com/Awis13/x86recomp vendor/x86recomp
           git -C vendor/x86recomp checkout "$(cut -d' ' -f2 X86RECOMP)"
 
+      - name: Patch x86recomp for the Xcode 26 SDK
+        working-directory: lpm
+        run: |
+          # rt_denoise.mm uses a property that only exists in the iOS/macOS 27 SDK, inside an
+          # @available(27) branch. The 26 SDK has the older name (used by the else branch), so
+          # use it in both: the same call every iOS 26 device already makes.
+          f=vendor/x86recomp/src/runtime/gfx/rt_denoise.mm
+          grep -c 'sc.reactiveMaskTextureUsage' "$f"
+          sed -i '' 's/sc\.reactiveMaskTextureUsage/sc.reactiveTextureUsage/' "$f"
+          ! grep -n 'reactiveMaskTextureUsage' "$f"
+
       - name: Lifter (Mac build, first pass)
         working-directory: lpm
         run: |
