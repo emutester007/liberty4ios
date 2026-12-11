@@ -46,7 +46,7 @@ jobs:
           GTAIV_PASS: ${{ secrets.GTAIV_PASS }}
         run: |
           mkdir -p "$RUNNER_TEMP/game"
-          7zz x -p"$GTAIV_PASS" -o"$RUNNER_TEMP/game" GTAIV.7z
+          7zz x ${GTAIV_PASS:+-p"$GTAIV_PASS"} -o"$RUNNER_TEMP/game" GTAIV.7z
           exe=$(find "$RUNNER_TEMP/game" -name GTAIV.exe | head -1)
           [ -n "$exe" ] || { echo "no GTAIV.exe inside GTAIV.7z"; exit 1; }
           echo "GTAIV_GAME_DIR=$(dirname "$exe")" >> "$GITHUB_ENV"
