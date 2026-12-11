@@ -17,6 +17,10 @@ on:
       ref:
         description: "Upstream branch, tag or commit of Awis13/liberty-pro-max"
         default: main
+      xbox_touch:
+        description: "Use an Xbox 360 style on-screen button layout"
+        type: boolean
+        default: true
 
 jobs:
   build:
@@ -83,6 +87,67 @@ jobs:
           grep -c 'sc.reactiveMaskTextureUsage' "$f"
           sed -i '' 's/sc\.reactiveMaskTextureUsage/sc.reactiveTextureUsage/' "$f"
           ! grep -n 'reactiveMaskTextureUsage' "$f"
+
+      - name: Xbox 360 touch controls layout
+        if: ${{ inputs.xbox_touch }}
+        working-directory: lpm
+        run: |
+          # Replaces the iPad-style on-screen buttons with an Xbox 360 pad's layout
+          # (src/touch_ios.mm). Fails loudly if upstream changed that file, so untick the
+          # "xbox_touch" box when running the workflow to build with the stock layout.
+          cat > "$RUNNER_TEMP/patch_touch.py" <<'PYEOF'
+          import sys
+          p = sys.argv[1]
+          s = open(p, encoding='utf-8').read()
+
+          # 1. two more D-pad names
+          old = "RIGHT = SDL_GAMEPAD_BUTTON_DPAD_RIGHT,"
+          assert s.count(old) == 1, "RIGHT constant not found"
+          s = s.replace(old, old + " DPDOWN = SDL_GAMEPAD_BUTTON_DPAD_DOWN,\n              DPLEFT = SDL_GAMEPAD_BUTTON_DPAD_LEFT,")
+
+          # 2. the layouts: an Xbox 360 pad's buttons, named and placed as on the pad
+          a = s.index("const std::vector<Def> kLayouts[3] = {")
+          b = s.index("constexpr CGFloat kStickRadius")
+          layouts = '''// Xbox 360 layout: face buttons as a diamond on the right, D-pad lower left, bumpers and
+          // triggers in the top corners, Back and Start at the top centre, L3 and R3 along the bottom.
+          // The left half still makes a stick under the finger, the rest of the right half the camera.
+          #define XBOX_FACE \\
+            {"Y", 2300, 1010, 110, Y, false}, {"X", 2070, 785, 110, X, false}, \\
+            {"B", 2530, 785, 110, B, false}, {"A", 2300, 560, 110, A, false}
+          #define XBOX_DPAD \\
+            {"\\u25B2", 420, 650, 95, UP, false}, {"\\u25BC", 420, 290, 95, DPDOWN, false}, \\
+            {"\\u25C0", 250, 470, 95, DPLEFT, false}, {"\\u25B6", 590, 470, 95, RIGHT, false}
+          #define XBOX_SHOULDERS \\
+            {"LB", 170, 1480, 105, LB, false}, {"RB", 2560, 1480, 105, RB, false}
+          #define XBOX_MIDDLE \\
+            {"Back", 1120, 1900, 85, BACK, false}, {"Start", 1612, 1900, 85, START, false}
+          #define XBOX_TRIGGERS \\
+            {"LT", 170, 1760, 105, kLeftTrigger, false}, {"RT", 2560, 1760, 105, kRightTrigger, false}
+          #define XBOX_CLICKS \\
+            {"L3", 800, 300, 90, LS, false}, {"R3", 1960, 330, 90, RS, false}
+          const std::vector<Def> kLayouts[3] = {
+              {XBOX_FACE, XBOX_DPAD, XBOX_SHOULDERS, XBOX_TRIGGERS, XBOX_MIDDLE, XBOX_CLICKS},
+              {XBOX_FACE, XBOX_DPAD, XBOX_SHOULDERS, XBOX_TRIGGERS, XBOX_MIDDLE, XBOX_CLICKS},
+              {XBOX_FACE, XBOX_DPAD, XBOX_SHOULDERS, XBOX_MIDDLE},
+          };
+
+          '''
+          s = s[:a] + layouts + s[b:]
+
+          # 3. the Xbox colours on A, B, X and Y
+          old = "    UIView* v = [self circle:d.main];\n"
+          assert s.count(old) == 1, "showLayout circle not found"
+          colours = old + '''    if (d.press == A) v.backgroundColor = [UIColor colorWithRed:0.18 green:0.62 blue:0.27 alpha:1];
+              else if (d.press == B) v.backgroundColor = [UIColor colorWithRed:0.84 green:0.22 blue:0.18 alpha:1];
+              else if (d.press == X) v.backgroundColor = [UIColor colorWithRed:0.17 green:0.43 blue:0.84 alpha:1];
+              else if (d.press == Y) v.backgroundColor = [UIColor colorWithRed:0.91 green:0.72 blue:0.10 alpha:1];
+          '''
+          s = s.replace(old, colours)
+
+          open(p, 'w', encoding='utf-8').write(s)
+          print("touch layout: Xbox 360")
+          PYEOF
+          python3 -I "$RUNNER_TEMP/patch_touch.py" src/touch_ios.mm
 
       - name: Lifter (Mac build, first pass)
         working-directory: lpm
