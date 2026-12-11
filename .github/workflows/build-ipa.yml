@@ -37,6 +37,15 @@ jobs:
           git checkout -q FETCH_HEAD
           git log -1 --oneline
 
+      - name: Select Xcode 26 (the iOS 26 SDK; the game's renderer needs its MetalFX API)
+        run: |
+          ls -d /Applications/Xcode*.app
+          x=$(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort -V | tail -1)
+          [ -n "$x" ] || { echo "No Xcode 26 on this runner image. Change runs-on to macos-26."; exit 1; }
+          sudo xcode-select -s "$x/Contents/Developer"
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+
       - name: Build tools
         run: |
           xcode-select -p; xcodebuild -version
