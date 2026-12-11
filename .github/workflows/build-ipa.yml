@@ -105,6 +105,39 @@ jobs:
           cmake --preset iphoneos
           cmake --build --preset iphoneos
 
+      - name: App icon (optional)
+        working-directory: lpm
+        run: |
+          # Priority: icon.png at the root of this repo (your own picture), else the game's own
+          # logo from loadingscreens.wtd (put that file at the root of this repo, or inside
+          # GTAIV.7z as pc/textures/loadingscreens.wtd). Neither: the app has no icon.
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" -q install pillow
+          mkdir -p out/icons
+          if [ -f "$GITHUB_WORKSPACE/icon.png" ]; then
+            "$RUNNER_TEMP/venv/bin/python" -I -c '
+          import sys
+          from PIL import Image
+          im = Image.open(sys.argv[1]).convert("RGBA")
+          bg = Image.new("RGBA", im.size, (0, 0, 0, 255)); bg.alpha_composite(im)
+          s = min(bg.size); l = (bg.width - s) // 2; t = (bg.height - s) // 2
+          bg.crop((l, t, l + s, t + s)).convert("RGB").resize((1024, 1024), Image.LANCZOS).save(sys.argv[2])
+          ' "$GITHUB_WORKSPACE/icon.png" out/icons/icon1024.png
+            echo "icon: from icon.png"
+          else
+            if [ -f "$GITHUB_WORKSPACE/loadingscreens.wtd" ]; then
+              mkdir -p "$GTAIV_GAME_DIR/pc/textures"
+              cp "$GITHUB_WORKSPACE/loadingscreens.wtd" "$GTAIV_GAME_DIR/pc/textures/"
+            fi
+            if [ -f "$GTAIV_GAME_DIR/pc/textures/loadingscreens.wtd" ]; then
+              "$RUNNER_TEMP/venv/bin/python" -I tools/make_ios_icon.py "$GTAIV_GAME_DIR" out/icons \
+                && echo "icon: from the game's logo" || echo "icon: could not be made, skipping"
+            else
+              echo "icon: no icon.png or loadingscreens.wtd, skipping"
+            fi
+          fi
+          ls -l out/icons || true
+
       - name: Package unsigned IPA
         working-directory: lpm
         run: |
@@ -121,6 +154,21 @@ jobs:
           done
           /usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier $BUNDLE_ID" "$app/Info.plist" ||
             /usr/libexec/PlistBuddy -c "Add :CFBundleIdentifier string $BUNDLE_ID" "$app/Info.plist"
+          # icon (as tools/ios_bundle.sh does): asset catalog compiled by actool, keys merged into Info.plist
+          if [ -f out/icons/icon1024.png ]; then
+            ic=out/ipa-icon
+            mkdir -p "$ic/Assets.xcassets/AppIcon.appiconset"
+            cp out/icons/icon1024.png "$ic/Assets.xcassets/AppIcon.appiconset/icon1024.png"
+            echo '{"info":{"author":"xcode","version":1}}' > "$ic/Assets.xcassets/Contents.json"
+            echo '{"images":[{"filename":"icon1024.png","idiom":"universal","platform":"ios","size":"1024x1024"}],"info":{"author":"xcode","version":1}}' \
+              > "$ic/Assets.xcassets/AppIcon.appiconset/Contents.json"
+            xcrun actool "$ic/Assets.xcassets" --compile "$app" --platform iphoneos \
+              --minimum-deployment-target 17.0 --app-icon AppIcon --target-device iphone \
+              --target-device ipad --output-partial-info-plist "$ic/partial.plist" \
+              --errors --warnings
+            /usr/libexec/PlistBuddy -c "Merge $ic/partial.plist" "$app/Info.plist"
+            cp out/icons/icon1024.png "$app/LauncherLogo.png"
+          fi
           # ad-hoc signature only; LiveContainer re-signs on its own
           for d in "$app"/Frameworks/*.dylib; do codesign --force --sign - "$d"; done
           codesign --force --sign - "$app"
