@@ -94,7 +94,7 @@ jobs:
         run: |
           # Replaces src/touch_ios.mm with an editable "input bridge" layout (the default):
           # on-screen buttons bound to gamepad buttons, keyboard keys or mouse buttons, edited in
-          # game with the pencil at the top. By default the game is shown only a keyboard and mouse
+          # game with the gear at the top. By default the game is shown only a keyboard and mouse
           # (no virtual controller); the launcher can show it a gamepad instead. Adds a "Touch controls" section to the launcher
           # (opacity, size, haptics, FPS counter, heat and battery readout, ...).
           # Refuses to run if upstream changed the two files it replaces or edits: use the
@@ -451,7 +451,7 @@ jobs:
 
           // Radius in points, on a screen w x h, with the player's size setting.
           inline float RadiusPts(float r, float w, float h, float scale) {
-            return std::max(22.f, r / 2048.f * std::min(w, h) * scale);
+            return std::max(16.f, r / 2048.f * std::min(w, h) * scale);
           }
 
           // The button whose centre is nearest the point, if the point is inside it (a
@@ -513,8 +513,8 @@ jobs:
           NSString* const kTouchLayoutModeKey = @"TouchLayoutMode";    // 0 input bridge (editable), 1 classic
           NSString* const kTouchDeviceKey = @"TouchDevice";            // what the game sees: 0 keyboard and mouse only, 1 a gamepad
           NSString* const kTouchOpacityKey = @"TouchOpacity";          // 20, 40, 60, 80 %
-          NSString* const kTouchSizeKey = @"TouchSize";                // 0.85, 1, 1.25, 1.5 times
-          NSString* const kTouchStickSizeKey = @"TouchStickSize";      // 100, 125, 155 points
+          NSString* const kTouchSizeKey = @"TouchSize";                // 0.5, 0.65, 0.85, 1.1 times
+          NSString* const kTouchStickSizeKey = @"TouchStickSize";      // 50, 65, 80 points
           NSString* const kTouchLookSpeedKey = @"TouchLookSpeed";      // slow .. fastest
           NSString* const kTouchHapticsKey = @"TouchHaptics";
           NSString* const kTouchEditButtonKey = @"TouchEditButton";    // 0 hidden, 1 shown
@@ -526,38 +526,45 @@ jobs:
           NSString* const kTouchLayoutDataKmKey = @"TouchLayoutDataKM";  // the edited keyboard and mouse layouts
 
           static const float kTouchOpacities[] = {0.2f, 0.4f, 0.6f, 0.8f};
-          static const float kTouchSizes[] = {0.85f, 1.0f, 1.25f, 1.5f};
-          static const float kTouchStickSizes[] = {100, 125, 155};
+          static const float kTouchSizes[] = {0.5f, 0.65f, 0.85f, 1.1f};
+          static const float kTouchStickSizes[] = {50, 65, 80};
           // Points a second of finger travel for the camera at full: the lower, the faster.
           static const float kTouchLookSpeeds[] = {1100, 840, 620, 460};
           static const float kReadoutFonts[] = {11, 14, 18};
 
           static inline void RegisterTouchDefaults(NSUserDefaults* d) {
-            // (A phone's buttons are small on its screen: they start larger there.)
+            // (A phone's screen is smaller: its buttons start a step smaller.)
             const bool phone = UIDevice.currentDevice.userInterfaceIdiom == UIUserInterfaceIdiomPhone;
             [d registerDefaults:@{
               kTouchLayoutModeKey : @0, kTouchDeviceKey : @0, kTouchOpacityKey : @1,
-              kTouchSizeKey : phone ? @2 : @1, kTouchStickSizeKey : @1, kTouchLookSpeedKey : @1,
+              kTouchSizeKey : phone ? @1 : @2, kTouchStickSizeKey : @1, kTouchLookSpeedKey : @1,
               kTouchHapticsKey : @1, kTouchEditButtonKey : @1, kReadoutFpsKey : @0, kReadoutStatusKey : @0,
               kReadoutCornerKey : @2, kReadoutSizeKey : @1
             }];
           }
 
-          // The launcher's rows: (title, key, items).
-          static inline NSArray* TouchRows() {
+          // The launcher's "Touch controls" groups: (title, rows of (title, key, items)). Each opens a
+          // screen of its own with its rows, so the launcher lists three lines here, not thirteen.
+          static inline NSArray* TouchGroups() {
             return @[
-              @[ @"Layout", kTouchLayoutModeKey, @[ @"Input bridge", @"Classic" ] ],
-              @[ @"Game sees", kTouchDeviceKey, @[ @"Keyboard + mouse", @"Gamepad" ] ],
-              @[ @"Button opacity", kTouchOpacityKey, @[ @"20%", @"40%", @"60%", @"80%" ] ],
-              @[ @"Button size", kTouchSizeKey, @[ @"Small", @"Normal", @"Large", @"Huge" ] ],
-              @[ @"Move stick size", kTouchStickSizeKey, @[ @"Small", @"Normal", @"Large" ] ],
-              @[ @"Camera speed", kTouchLookSpeedKey, @[ @"Slow", @"Normal", @"Fast", @"Fastest" ] ],
-              @[ @"Haptics", kTouchHapticsKey, @[ @"Off", @"On" ] ],
-              @[ @"Edit button in game", kTouchEditButtonKey, @[ @"Hide", @"Show" ] ],
-              @[ @"FPS counter", kReadoutFpsKey, @[ @"Off", @"On" ] ],
-              @[ @"Heat and battery", kReadoutStatusKey, @[ @"Off", @"On" ] ],
-              @[ @"Readout corner", kReadoutCornerKey, @[ @"Top left", @"Top right", @"Bottom left", @"Bottom right" ] ],
-              @[ @"Readout size", kReadoutSizeKey, @[ @"Small", @"Medium", @"Large" ] ],
+              @[ @"Controls", @[
+                @[ @"Layout", kTouchLayoutModeKey, @[ @"Input bridge", @"Classic" ] ],
+                @[ @"Game sees", kTouchDeviceKey, @[ @"Keyboard + mouse", @"Gamepad" ] ],
+                @[ @"Camera speed", kTouchLookSpeedKey, @[ @"Slow", @"Normal", @"Fast", @"Fastest" ] ],
+                @[ @"Haptics", kTouchHapticsKey, @[ @"Off", @"On" ] ],
+                @[ @"Gear button in game", kTouchEditButtonKey, @[ @"Hide", @"Show" ] ],
+              ] ],
+              @[ @"Buttons", @[
+                @[ @"Button opacity", kTouchOpacityKey, @[ @"20%", @"40%", @"60%", @"80%" ] ],
+                @[ @"Button size", kTouchSizeKey, @[ @"Tiny", @"Small", @"Normal", @"Large" ] ],
+                @[ @"Move stick size", kTouchStickSizeKey, @[ @"Small", @"Normal", @"Large" ] ],
+              ] ],
+              @[ @"Readout", @[
+                @[ @"FPS counter", kReadoutFpsKey, @[ @"Off", @"On" ] ],
+                @[ @"Heat and battery", kReadoutStatusKey, @[ @"Off", @"On" ] ],
+                @[ @"Corner", kReadoutCornerKey, @[ @"Top left", @"Top right", @"Bottom left", @"Bottom right" ] ],
+                @[ @"Text size", kReadoutSizeKey, @[ @"Small", @"Medium", @"Large" ] ],
+              ] ],
             ];
           }
           IB_FILE_END
@@ -566,7 +573,7 @@ jobs:
           // drives a virtual gamepad, and, where a button is bound to a key or a mouse
           // button, the keyboard and mouse the game reads through SDL (the same events a
           // real keyboard or mouse makes). The default "input bridge" layout is
-          // editable in game (the pencil at the top: drag buttons, resize them, add
+          // editable in game (the gear at the top: drag buttons, resize them, add
           // them, bind each to a gamepad button, a key or a mouse button); the
           // "classic" layout is the fixed original. One layout on foot, one in a
           // vehicle, one in the menus (bench.cpp says which). The left half of the
@@ -1043,8 +1050,8 @@ jobs:
                 const CGFloat R = g_s.stick;
                 _ring.frame = CGRectMake(p.x - R, p.y - R, 2 * R, 2 * R);
                 _ring.layer.cornerRadius = R;
-                _knob.bounds = CGRectMake(0, 0, 90, 90);
-                _knob.layer.cornerRadius = 45;
+                _knob.bounds = CGRectMake(0, 0, R * 0.72, R * 0.72);
+                _knob.layer.cornerRadius = R * 0.36;
                 _knob.center = p;
                 _ring.hidden = _knob.hidden = NO;
               }
@@ -1183,7 +1190,9 @@ jobs:
           }
 
           - (void)buildEditUI {
-            _pencil = [self chip:@"✎" tag:1];
+            _pencil = [self chip:@"" tag:1];
+            [_pencil setImage:[UIImage systemImageNamed:@"gearshape.fill"] forState:UIControlStateNormal];
+            _pencil.tintColor = UIColor.whiteColor;
             _row1 = @[ [self chip:@"Done" tag:2], [self chip:@"Add" tag:3], [self chip:@"On foot" tag:4], [self chip:@"Reset" tag:5] ];
             _row2 = @[ [self chip:@"Bind" tag:6], [self chip:@"−" tag:7], [self chip:@"+" tag:8], [self chip:@"Hold: off" tag:9],
                        [self chip:@"Circle" tag:11], [self chip:@"Delete" tag:10] ];
@@ -1267,7 +1276,7 @@ jobs:
           - (void)chipTapped:(UIButton*)sender {
             const BOOL has = _sel >= 0 && _sel < int([self curLayout].size());
             switch (sender.tag) {
-              case 1:  // the pencil
+              case 1:  // the gear
                 [self releaseAll];
                 _edit = YES;
                 _editCtx = std::clamp(g_context.load(), 0, int(kContextCount) - 1);
@@ -1547,31 +1556,106 @@ jobs:
           rep('kGraphics, kFixesSection, kSectionCount, kShaders }','kGraphics, kTouchSection, kFixesSection, kSectionCount, kShaders }')
           rep('    case kFixesSection: return @"Fixes";\n','    case kTouchSection: return @"Touch controls";\n    case kFixesSection: return @"Fixes";\n')
           rep('  // An episode\'s folder the game will not take,','''  if (s == kTouchSection)
-              return @"Input bridge: tap the pencil at the top of the screen in game to move, resize, add and re-bind "
+              return @"Input bridge: tap the gear at the top of the screen in game to move, resize, reshape, add and re-bind "
                      @"buttons to gamepad buttons, keyboard keys or mouse buttons. Changes apply on the next start. With \\"Keyboard + mouse\\" the game is shown no controller at all.";
             // An episode\'s folder the game will not take,''')
-          rep('    case kFixesSection: return ShownFixCount();\n','    case kTouchSection: return TouchRows().count + 1;  // the last row resets the edited layout\n    case kFixesSection: return ShownFixCount();\n')
-          rep('  NSString* key;\n  if (ip.section == kGame ||','''  if (ip.section == kTouchSection && ip.row == NSInteger(TouchRows().count)) {
-              cell.textLabel.text = @"Reset edited touch layout";
-              cell.textLabel.textColor = UIColor.systemRedColor;
+          rep('    case kFixesSection: return ShownFixCount();\n','    case kTouchSection: return TouchGroups().count + 1;  // its groups, then a reset\n    case kFixesSection: return ShownFixCount();\n')
+          rep('  NSString* key;\n  if (ip.section == kGame ||','''  if (ip.section == kTouchSection) {
+              if (ip.row == NSInteger(TouchGroups().count)) {
+                cell.textLabel.text = @"Reset edited touch layout";
+                cell.textLabel.textColor = UIColor.systemRedColor;
+              } else {
+                cell.textLabel.text = TouchGroups()[ip.row][0];
+                cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+              }
               cell.selectionStyle = UITableViewCellSelectionStyleDefault;
               return cell;
             }
             NSString* key;
             if (ip.section == kGame ||''')
-          rep('''  if (ip.section == kGraphics) {
-              NSArray* row = GraphicsRows()[ip.row];''','''  if (ip.section == kGraphics || ip.section == kTouchSection) {
-              NSArray* row = ip.section == kTouchSection ? TouchRows()[ip.row] : GraphicsRows()[ip.row];''')
-          rep('''  if (ip.section != kGame || ip.row != NSInteger(GameRows().count) || !self.shaderPreparation.canCompile) return;''','''  if (ip.section == kTouchSection && ip.row == NSInteger(TouchRows().count)) {
-              [_d removeObjectForKey:kTouchLayoutDataKey];
-              [_d removeObjectForKey:kTouchLayoutDataKmKey];
+          rep('''  if (ip.section != kGame || ip.row != NSInteger(GameRows().count) || !self.shaderPreparation.canCompile) return;''','''  if (ip.section == kTouchSection) {
+              if (ip.row == NSInteger(TouchGroups().count)) {
+                [_d removeObjectForKey:kTouchLayoutDataKey];
+                [_d removeObjectForKey:kTouchLayoutDataKmKey];
+              } else {
+                LpmTouchGroup* group = [LpmTouchGroup new];
+                group.groupTitle = TouchGroups()[ip.row][0];
+                group.rows = TouchGroups()[ip.row][1];
+                group.modalPresentationStyle = UIModalPresentationPageSheet;
+                [self presentViewController:group animated:YES completion:nil];
+              }
               return;
             }
             if (ip.section != kGame || ip.row != NSInteger(GameRows().count) || !self.shaderPreparation.canCompile) return;''')
-          rep('''    RegisterDefaults(d);
-          #if TARGET_OS_TV''','''    RegisterDefaults(d);
-              RegisterTouchDefaults(d);
-          #if TARGET_OS_TV''')
+          rep('    RegisterDefaults(d);\n#if TARGET_OS_TV','    RegisterDefaults(d);\n    RegisterTouchDefaults(d);\n#if TARGET_OS_TV')
+          rep('@interface LpmAchievements : UIViewController <UITableViewDataSource, UITableViewDelegate>\n@end\n','''// One group of the touch settings, as a sheet of its own: a row for each setting, its choices
+          // beside it. Stores the chosen index under the setting's key (touch_options.h).
+          @interface LpmTouchGroup : UIViewController <UITableViewDataSource>
+          @property(copy) NSString* groupTitle;
+          @property(strong) NSArray* rows;
+          @end
+
+          @implementation LpmTouchGroup {
+            UITableView* _table;
+          }
+          - (void)viewDidLoad {
+            [super viewDidLoad];
+            self.view.backgroundColor = [UIColor colorWithWhite:0.05 alpha:1];
+            _table = [[UITableView alloc] initWithFrame:self.view.bounds style:UITableViewStyleInsetGrouped];
+            _table.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+            _table.dataSource = self;
+            _table.backgroundColor = UIColor.clearColor;
+            UIView* header = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 100, 56)];
+            UILabel* title = [[UILabel alloc] initWithFrame:CGRectMake(20, 8, 300, 40)];
+            title.text = self.groupTitle;
+            title.font = [UIFont preferredFontForTextStyle:UIFontTextStyleTitle2];
+            title.textColor = UIColor.whiteColor;
+            [header addSubview:title];
+            UIButton* done = [UIButton buttonWithType:UIButtonTypeSystem];
+            [done setTitle:@"Done" forState:UIControlStateNormal];
+            done.frame = CGRectMake(0, 8, 80, 40);
+            done.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin;
+            [done addTarget:self action:@selector(close) forControlEvents:UIControlEventTouchUpInside];
+            [header addSubview:done];
+            header.autoresizingMask = UIViewAutoresizingFlexibleWidth;
+            _table.tableHeaderView = header;
+            [self.view addSubview:_table];
+          }
+          - (void)viewDidLayoutSubviews {
+            [super viewDidLayoutSubviews];
+            UIView* header = _table.tableHeaderView;
+            header.subviews.lastObject.frame = CGRectMake(self.view.bounds.size.width - 100, 8, 80, 40);
+          }
+          - (void)close {
+            [self dismissViewControllerAnimated:YES completion:nil];
+          }
+          - (NSInteger)tableView:(UITableView*)t numberOfRowsInSection:(NSInteger)s {
+            return self.rows.count;
+          }
+          - (UITableViewCell*)tableView:(UITableView*)t cellForRowAtIndexPath:(NSIndexPath*)ip {
+            UITableViewCell* cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
+            cell.selectionStyle = UITableViewCellSelectionStyleNone;
+            cell.backgroundColor = [UIColor colorWithWhite:0.11 alpha:1];
+            NSArray* row = self.rows[ip.row];
+            cell.textLabel.text = row[0];
+            cell.textLabel.numberOfLines = 0;
+            NSArray* items = row[2];
+            UISegmentedControl* seg = [[UISegmentedControl alloc] initWithItems:items];
+            seg.selectedSegmentIndex = std::clamp<NSInteger>([NSUserDefaults.standardUserDefaults integerForKey:row[1]], 0, NSInteger(items.count) - 1);
+            seg.accessibilityIdentifier = row[1];
+            [seg addTarget:self action:@selector(changed:) forControlEvents:UIControlEventValueChanged];
+            [seg sizeToFit];
+            cell.accessoryView = seg;
+            return cell;
+          }
+          - (void)changed:(UISegmentedControl*)seg {
+            [NSUserDefaults.standardUserDefaults setInteger:seg.selectedSegmentIndex forKey:seg.accessibilityIdentifier];
+          }
+          @end
+
+          @interface LpmAchievements : UIViewController <UITableViewDataSource, UITableViewDelegate>
+          @end
+          ''')
           open(p,'w').write(s)
           IB_PY_END
           python3 -I "$RUNNER_TEMP/patch_launcher.py" src/launcher_ios.mm
