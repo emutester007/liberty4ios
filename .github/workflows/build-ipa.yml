@@ -15,10 +15,10 @@ on:
   workflow_dispatch:
     inputs:
       ref:
-        description: "Upstream branch, tag or commit of Awis13/liberty-pro-max"
-        default: main
-      xbox_touch:
-        description: "Use an Xbox 360 style on-screen button layout"
+        description: "Upstream commit of Awis13/liberty-pro-max (default: the one the input bridge was checked against)"
+        default: ea436ae404d9a4ea5cee10af29c562ba33b5a751
+      input_bridge:
+        description: "Editable on-screen buttons (gamepad, keyboard, mouse) and touch settings; untick for the stock controls"
         type: boolean
         default: true
 
@@ -88,66 +88,1417 @@ jobs:
           sed -i '' 's/sc\.reactiveMaskTextureUsage/sc.reactiveTextureUsage/' "$f"
           ! grep -n 'reactiveMaskTextureUsage' "$f"
 
-      - name: Xbox 360 touch controls layout
-        if: ${{ inputs.xbox_touch }}
+      - name: Input bridge touch controls (editable buttons, keyboard and mouse, readout)
+        if: ${{ inputs.input_bridge }}
         working-directory: lpm
         run: |
-          # Replaces the iPad-style on-screen buttons with an Xbox 360 pad's layout
-          # (src/touch_ios.mm). Fails loudly if upstream changed that file, so untick the
-          # "xbox_touch" box when running the workflow to build with the stock layout.
-          cat > "$RUNNER_TEMP/patch_touch.py" <<'PYEOF'
-          import sys
-          p = sys.argv[1]
-          s = open(p, encoding='utf-8').read()
+          # Replaces src/touch_ios.mm with an editable "input bridge" layout (the default):
+          # on-screen buttons bound to gamepad buttons, keyboard keys or mouse buttons, edited in
+          # game with the pencil at the top. Adds a "Touch controls" section to the launcher
+          # (opacity, size, haptics, FPS counter, heat and battery readout, ...).
+          # Refuses to run if upstream changed the two files it replaces or edits: use the
+          # default "ref" (the commit this was written against), or untick "input_bridge".
+          echo "43980d6a5aaa3ea91872c4d6b621e5d361bf544c9cef2fe9b9f1599bc8c284a0  src/touch_ios.mm" | shasum -a 256 -c -
+          echo "8065fe918dfae0c2c4954111dc83d14f47e1b5ef02ef5a5986423a75932dcd6e  src/launcher_ios.mm" | shasum -a 256 -c -
+          cat > src/touch_model.h <<'IB_FILE_END'
+          // Touch-control model: the buttons, what each one presses (a gamepad button,
+          // a keyboard key or a mouse button), the default layouts, saving and loading,
+          // and the small bits of logic that need no UI. Pure C++, so it can be tested
+          // anywhere. Used by touch_ios.mm.
+          #pragma once
 
-          # 1. two more D-pad names
-          old = "RIGHT = SDL_GAMEPAD_BUTTON_DPAD_RIGHT,"
-          assert s.count(old) == 1, "RIGHT constant not found"
-          s = s.replace(old, old + " DPDOWN = SDL_GAMEPAD_BUTTON_DPAD_DOWN,\n              DPLEFT = SDL_GAMEPAD_BUTTON_DPAD_LEFT,")
+          #include <SDL3/SDL.h>
 
-          # 2. the layouts: an Xbox 360 pad's buttons, named and placed as on the pad
-          a = s.index("const std::vector<Def> kLayouts[3] = {")
-          b = s.index("constexpr CGFloat kStickRadius")
-          layouts = '''// Xbox 360 layout: face buttons as a diamond on the right, D-pad lower left, bumpers and
-          // triggers in the top corners, Back and Start at the top centre, L3 and R3 along the bottom.
-          // The left half still makes a stick under the finger, the rest of the right half the camera.
-          #define XBOX_FACE \\
-            {"Y", 2300, 1010, 110, Y, false}, {"X", 2070, 785, 110, X, false}, \\
-            {"B", 2530, 785, 110, B, false}, {"A", 2300, 560, 110, A, false}
-          #define XBOX_DPAD \\
-            {"\\u25B2", 420, 650, 95, UP, false}, {"\\u25BC", 420, 290, 95, DPDOWN, false}, \\
-            {"\\u25C0", 250, 470, 95, DPLEFT, false}, {"\\u25B6", 590, 470, 95, RIGHT, false}
-          #define XBOX_SHOULDERS \\
-            {"LB", 170, 1480, 105, LB, false}, {"RB", 2560, 1480, 105, RB, false}
-          #define XBOX_MIDDLE \\
-            {"Back", 1120, 1900, 85, BACK, false}, {"Start", 1612, 1900, 85, START, false}
-          #define XBOX_TRIGGERS \\
-            {"LT", 170, 1760, 105, kLeftTrigger, false}, {"RT", 2560, 1760, 105, kRightTrigger, false}
-          #define XBOX_CLICKS \\
-            {"L3", 800, 300, 90, LS, false}, {"R3", 1960, 330, 90, RS, false}
-          const std::vector<Def> kLayouts[3] = {
-              {XBOX_FACE, XBOX_DPAD, XBOX_SHOULDERS, XBOX_TRIGGERS, XBOX_MIDDLE, XBOX_CLICKS},
-              {XBOX_FACE, XBOX_DPAD, XBOX_SHOULDERS, XBOX_TRIGGERS, XBOX_MIDDLE, XBOX_CLICKS},
-              {XBOX_FACE, XBOX_DPAD, XBOX_SHOULDERS, XBOX_MIDDLE},
+          #include <algorithm>
+          #include <cmath>
+          #include <cstdio>
+          #include <cstdlib>
+          #include <map>
+          #include <sstream>
+          #include <string>
+          #include <vector>
+
+          namespace gtaiv::touch {
+
+          enum Context { kOnFoot, kInVehicle, kMenu, kContextCount };
+          enum Kind { kNone, kPad, kKey, kMouse };
+
+          constexpr int kLeftTrigger = -1, kRightTrigger = -2;  // pad codes beside SDL's buttons
+          constexpr int kWheelUp = 100, kWheelDown = 101;       // mouse codes beside SDL_BUTTON_*
+
+          struct Bind {
+            int kind = kNone;
+            int code = 0;
+            bool operator==(const Bind& o) const { return kind == o.kind && code == o.code; }
+            int Key() const { return kind * 1000 + code + 10; }  // one id per thing that can be pressed
           };
 
-          '''
-          s = s[:a] + layouts + s[b:]
+          // x, y: 0..1 across the screen, y from the top. r: the radius on a screen 2048
+          // high; it scales with the screen's shorter side.
+          struct Button {
+            std::string label;
+            float x = 0.5f, y = 0.5f, r = 90;
+            Bind bind;
+            bool latch = false;  // a tap holds it until the next tap
+            bool main = false;   // drawn in the accent colour
+          };
+          using Layout = std::vector<Button>;
+          struct Layouts {
+            Layout ctx[kContextCount];
+          };
 
-          # 3. the Xbox colours on A, B, X and Y
-          old = "    UIView* v = [self circle:d.main];\n"
-          assert s.count(old) == 1, "showLayout circle not found"
-          colours = old + '''    if (d.press == A) v.backgroundColor = [UIColor colorWithRed:0.18 green:0.62 blue:0.27 alpha:1];
-              else if (d.press == B) v.backgroundColor = [UIColor colorWithRed:0.84 green:0.22 blue:0.18 alpha:1];
-              else if (d.press == X) v.backgroundColor = [UIColor colorWithRed:0.17 green:0.43 blue:0.84 alpha:1];
-              else if (d.press == Y) v.backgroundColor = [UIColor colorWithRed:0.91 green:0.72 blue:0.10 alpha:1];
-          '''
-          s = s.replace(old, colours)
+          constexpr float kMinR = 40, kMaxR = 220;
 
-          open(p, 'w', encoding='utf-8').write(s)
-          print("touch layout: Xbox 360")
-          PYEOF
-          python3 -I "$RUNNER_TEMP/patch_touch.py" src/touch_ios.mm
+          inline Button Def(const char* label, float x, float y, float r, int kind, int code, bool main) {
+            Button b;
+            b.label = label;
+            b.x = x / 2732.f;        // the original table's 2732 x 2048 screen, y up
+            b.y = 1.f - y / 2048.f;  // -> 0..1, y down
+            b.r = r;
+            b.bind = {kind, code};
+            b.main = main;
+            return b;
+          }
+
+          inline Layouts DefaultLayouts() {
+            constexpr int P = kPad;
+            constexpr int A = SDL_GAMEPAD_BUTTON_SOUTH, B = SDL_GAMEPAD_BUTTON_EAST, X = SDL_GAMEPAD_BUTTON_WEST,
+                          Y = SDL_GAMEPAD_BUTTON_NORTH, LS = SDL_GAMEPAD_BUTTON_LEFT_STICK,
+                          RS = SDL_GAMEPAD_BUTTON_RIGHT_STICK, LB = SDL_GAMEPAD_BUTTON_LEFT_SHOULDER,
+                          RB = SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER, UP = SDL_GAMEPAD_BUTTON_DPAD_UP,
+                          RIGHT = SDL_GAMEPAD_BUTTON_DPAD_RIGHT, START = SDL_GAMEPAD_BUTTON_START,
+                          BACK = SDL_GAMEPAD_BUTTON_BACK;
+            Layouts l;
+            l.ctx[kOnFoot] = {Def("Fire", 2430, 520, 135, P, kRightTrigger, true), Def("Aim", 2150, 330, 115, P, kLeftTrigger, true),
+                              Def("Run", 2470, 240, 115, P, A, false),             Def("Jump", 2130, 640, 95, P, X, false),
+                              Def("Enter", 2360, 800, 95, P, Y, false),            Def("Cover", 2600, 790, 85, P, RB, false),
+                              Def("Reload", 1890, 470, 85, P, B, false),           Def("Crouch", 1880, 240, 75, P, LS, false),
+                              Def("Weapon", 1640, 150, 70, P, RIGHT, false),       Def("Phone", 2600, 1720, 70, P, UP, false),
+                              Def("Menu", 2600, 1920, 60, P, START, false),        Def("Map", 130, 1920, 60, P, START, false)};
+            l.ctx[kInVehicle] = {Def("Gas", 2430, 400, 150, P, kRightTrigger, true), Def("Brake", 2110, 280, 130, P, kLeftTrigger, true),
+                                 Def("Hand brake", 2110, 610, 105, P, RB, false),    Def("Exit", 2470, 760, 95, P, Y, false),
+                                 Def("Horn", 1830, 400, 80, P, LS, false),           Def("Radio", 1620, 160, 75, P, RIGHT, false),
+                                 Def("Look back", 1830, 160, 75, P, RS, false),      Def("Camera", 2600, 1500, 70, P, BACK, false),
+                                 Def("Phone", 2600, 1720, 70, P, UP, false),         Def("Menu", 2600, 1920, 60, P, START, false),
+                                 Def("Map", 130, 1920, 60, P, START, false)};
+            l.ctx[kMenu] = {Def("Accept", 2430, 400, 135, P, A, true), Def("Back", 2110, 280, 115, P, B, false),
+                            Def("Prev", 1830, 160, 75, P, LB, false),  Def("Next", 2110, 560, 75, P, RB, false),
+                            Def("Menu", 2600, 1920, 60, P, START, false)};
+            return l;
+          }
+
+          // ---- Saving and loading -------------------------------------------------
+
+          inline std::string Escape(const std::string& s) {
+            std::string o;
+            for (unsigned char c : s) {
+              if (c == '%' || c == '|' || c == '\n' || c == '\r' || c < 32) {
+                char b[4];
+                std::snprintf(b, sizeof b, "%%%02X", c);
+                o += b;
+              } else {
+                o += char(c);
+              }
+            }
+            return o;
+          }
+
+          inline bool Unescape(const std::string& s, std::string* out) {
+            out->clear();
+            for (size_t i = 0; i < s.size(); i++) {
+              if (s[i] != '%') {
+                *out += s[i];
+                continue;
+              }
+              if (i + 2 >= s.size()) return false;
+              char* end = nullptr;
+              const std::string h = s.substr(i + 1, 2);
+              const long v = std::strtol(h.c_str(), &end, 16);
+              if (end != h.c_str() + 2) return false;
+              *out += char(v);
+              i += 2;
+            }
+            return true;
+          }
+
+          inline std::string Serialize(const Layouts& l) {
+            std::ostringstream o;
+            o << "GTAIVTOUCH1\n";
+            for (int c = 0; c < kContextCount; c++) {
+              o << "C" << c << "\n";
+              for (const Button& b : l.ctx[c])
+                o << Escape(b.label) << "|" << b.x << "|" << b.y << "|" << b.r << "|" << b.bind.kind << "|" << b.bind.code
+                  << "|" << (b.latch ? 1 : 0) << "|" << (b.main ? 1 : 0) << "\n";
+            }
+            return o.str();
+          }
+
+          inline std::vector<std::string> Split(const std::string& s, char sep) {
+            std::vector<std::string> v;
+            std::string cur;
+            for (char c : s) {
+              if (c == sep) {
+                v.push_back(cur);
+                cur.clear();
+              } else {
+                cur += c;
+              }
+            }
+            v.push_back(cur);
+            return v;
+          }
+
+          inline bool ToNum(const std::string& s, double* v) {
+            if (s.empty()) return false;
+            char* end = nullptr;
+            *v = std::strtod(s.c_str(), &end);
+            return end == s.c_str() + s.size() && std::isfinite(*v);
+          }
+
+          // Any fault -> false and *out untouched; the caller uses the defaults.
+          inline bool Parse(const std::string& text, Layouts* out) {
+            const std::vector<std::string> lines = Split(text, '\n');
+            if (lines.empty() || lines[0] != "GTAIVTOUCH1") return false;
+            Layouts l;
+            int ctx = -1;
+            bool seen[kContextCount] = {};
+            for (size_t i = 1; i < lines.size(); i++) {
+              const std::string& s = lines[i];
+              if (s.empty()) continue;
+              if (s.size() == 2 && s[0] == 'C' && s[1] >= '0' && s[1] < '0' + kContextCount) {
+                ctx = s[1] - '0';
+                if (seen[ctx]) return false;
+                seen[ctx] = true;
+                continue;
+              }
+              if (ctx < 0) return false;
+              const std::vector<std::string> f = Split(s, '|');
+              if (f.size() != 8) return false;
+              Button b;
+              double x, y, r, kind, code, latch, main;
+              if (!Unescape(f[0], &b.label) || !ToNum(f[1], &x) || !ToNum(f[2], &y) || !ToNum(f[3], &r) || !ToNum(f[4], &kind) ||
+                  !ToNum(f[5], &code) || !ToNum(f[6], &latch) || !ToNum(f[7], &main))
+                return false;
+              if (kind < kNone || kind > kMouse || code < -2 || code > 500) return false;
+              if (b.label.size() > 40 || l.ctx[ctx].size() >= 40) return false;
+              b.x = float(std::clamp(x, 0.0, 1.0));
+              b.y = float(std::clamp(y, 0.0, 1.0));
+              b.r = float(std::clamp(r, double(kMinR), double(kMaxR)));
+              b.bind = {int(kind), int(code)};
+              b.latch = latch != 0;
+              b.main = main != 0;
+              l.ctx[ctx].push_back(b);
+            }
+            for (bool s : seen)
+              if (!s) return false;
+            *out = l;
+            return true;
+          }
+
+          // ---- What can be bound --------------------------------------------------
+
+          struct Choice {
+            const char* name;
+            int code;
+          };
+
+          inline const std::vector<Choice>& PadChoices() {
+            static const std::vector<Choice> v = {
+                {"A (south)", SDL_GAMEPAD_BUTTON_SOUTH},        {"B (east)", SDL_GAMEPAD_BUTTON_EAST},
+                {"X (west)", SDL_GAMEPAD_BUTTON_WEST},          {"Y (north)", SDL_GAMEPAD_BUTTON_NORTH},
+                {"Left bumper", SDL_GAMEPAD_BUTTON_LEFT_SHOULDER}, {"Right bumper", SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER},
+                {"Left trigger", kLeftTrigger},                 {"Right trigger", kRightTrigger},
+                {"Left stick click", SDL_GAMEPAD_BUTTON_LEFT_STICK}, {"Right stick click", SDL_GAMEPAD_BUTTON_RIGHT_STICK},
+                {"D-pad up", SDL_GAMEPAD_BUTTON_DPAD_UP},       {"D-pad down", SDL_GAMEPAD_BUTTON_DPAD_DOWN},
+                {"D-pad left", SDL_GAMEPAD_BUTTON_DPAD_LEFT},   {"D-pad right", SDL_GAMEPAD_BUTTON_DPAD_RIGHT},
+                {"Start", SDL_GAMEPAD_BUTTON_START},            {"Back", SDL_GAMEPAD_BUTTON_BACK}};
+            return v;
+          }
+
+          inline const std::vector<Choice>& KeyChoices() {
+            static std::vector<Choice> v;
+            static std::vector<std::string> names;  // stable storage for the generated names
+            if (v.empty()) {
+              names.reserve(64);
+              for (int i = 0; i < 26; i++) names.push_back(std::string(1, char('A' + i)));
+              for (int i = 0; i < 10; i++) names.push_back(std::string(1, char('0' + (i + 1) % 10)));
+              for (int i = 0; i < 12; i++) names.push_back("F" + std::to_string(i + 1));
+              size_t n = 0;
+              for (int i = 0; i < 26; i++) v.push_back({names[n++].c_str(), SDL_SCANCODE_A + i});
+              for (int i = 0; i < 10; i++) v.push_back({names[n++].c_str(), SDL_SCANCODE_1 + i});
+              for (int i = 0; i < 12; i++) v.push_back({names[n++].c_str(), SDL_SCANCODE_F1 + i});
+              const Choice more[] = {{"Space", SDL_SCANCODE_SPACE},       {"Enter", SDL_SCANCODE_RETURN},
+                                     {"Escape", SDL_SCANCODE_ESCAPE},     {"Tab", SDL_SCANCODE_TAB},
+                                     {"Backspace", SDL_SCANCODE_BACKSPACE}, {"Left Shift", SDL_SCANCODE_LSHIFT},
+                                     {"Left Ctrl", SDL_SCANCODE_LCTRL},   {"Left Alt", SDL_SCANCODE_LALT},
+                                     {"Up", SDL_SCANCODE_UP},             {"Down", SDL_SCANCODE_DOWN},
+                                     {"Left", SDL_SCANCODE_LEFT},         {"Right", SDL_SCANCODE_RIGHT},
+                                     {"Page Up", SDL_SCANCODE_PAGEUP},    {"Page Down", SDL_SCANCODE_PAGEDOWN},
+                                     {"Home", SDL_SCANCODE_HOME},         {"End", SDL_SCANCODE_END},
+                                     {"Insert", SDL_SCANCODE_INSERT},     {"Delete", SDL_SCANCODE_DELETE},
+                                     {"Caps Lock", SDL_SCANCODE_CAPSLOCK}, {"` (tilde)", SDL_SCANCODE_GRAVE},
+                                     {"- (minus)", SDL_SCANCODE_MINUS},   {"= (equals)", SDL_SCANCODE_EQUALS},
+                                     {", (comma)", SDL_SCANCODE_COMMA},   {". (period)", SDL_SCANCODE_PERIOD},
+                                     {"/ (slash)", SDL_SCANCODE_SLASH},   {"; (semicolon)", SDL_SCANCODE_SEMICOLON},
+                                     {"' (quote)", SDL_SCANCODE_APOSTROPHE}, {"[ (bracket)", SDL_SCANCODE_LEFTBRACKET},
+                                     {"] (bracket)", SDL_SCANCODE_RIGHTBRACKET}, {"\\ (backslash)", SDL_SCANCODE_BACKSLASH},
+                                     {"Numpad 0", SDL_SCANCODE_KP_0},     {"Numpad 1", SDL_SCANCODE_KP_1},
+                                     {"Numpad 2", SDL_SCANCODE_KP_2},     {"Numpad 3", SDL_SCANCODE_KP_3},
+                                     {"Numpad 4", SDL_SCANCODE_KP_4},     {"Numpad 5", SDL_SCANCODE_KP_5},
+                                     {"Numpad 6", SDL_SCANCODE_KP_6},     {"Numpad 7", SDL_SCANCODE_KP_7},
+                                     {"Numpad 8", SDL_SCANCODE_KP_8},     {"Numpad 9", SDL_SCANCODE_KP_9}};
+              for (const Choice& c : more) v.push_back(c);
+            }
+            return v;
+          }
+
+          inline const std::vector<Choice>& MouseChoices() {
+            static const std::vector<Choice> v = {{"Left click", SDL_BUTTON_LEFT},   {"Right click", SDL_BUTTON_RIGHT},
+                                                  {"Middle click", SDL_BUTTON_MIDDLE}, {"Wheel up", kWheelUp},
+                                                  {"Wheel down", kWheelDown}};
+            return v;
+          }
+
+          inline const std::vector<Choice>& Choices(int kind) {
+            static const std::vector<Choice> none;
+            return kind == kPad ? PadChoices() : kind == kKey ? KeyChoices() : kind == kMouse ? MouseChoices() : none;
+          }
+
+          inline std::string BindName(const Bind& b) {
+            for (const Choice& c : Choices(b.kind))
+              if (c.code == b.code) return c.name;
+            return b.kind == kNone ? "Nothing" : "?";
+          }
+
+          // What a new or re-bound button is called: short enough for a circle.
+          inline std::string ShortName(const Bind& b) {
+            std::string n = BindName(b);
+            const struct {
+              const char *from, *to;
+            } shorten[] = {{"Left trigger", "LT"}, {"Right trigger", "RT"}, {"Left bumper", "LB"}, {"Right bumper", "RB"},
+                           {"Left stick click", "LS"}, {"Right stick click", "RS"}, {"D-pad ", "D-"},
+                           {"Left Shift", "Shift"}, {"Left Ctrl", "Ctrl"}, {"Left Alt", "Alt"}, {"Left click", "LMB"},
+                           {"Right click", "RMB"}, {"Middle click", "MMB"}, {"Backspace", "Bksp"}, {"Escape", "Esc"}};
+            for (const auto& s : shorten)
+              if (n.rfind(s.from, 0) == 0) return std::string(s.to) + n.substr(std::string(s.from).size());
+            const size_t p = n.find(" (");
+            if (p != std::string::npos) n = n.substr(0, p);
+            return n;
+          }
+
+          // ---- Presses, shared by buttons ----------------------------------------
+
+          // Two buttons can press the same thing; it is down from the first press to the
+          // last release.
+          class Bus {
+           public:
+            bool Down(const Bind& b) { return ++n_[b.Key()] == 1; }
+            bool Up(const Bind& b) {
+              auto it = n_.find(b.Key());
+              if (it == n_.end()) return false;
+              if (--it->second > 0) return false;
+              n_.erase(it);
+              return true;
+            }
+            bool Held(const Bind& b) const { return n_.count(b.Key()) != 0; }
+            // Everything held, forgotten: the caller lifts each one.
+            std::vector<Bind> Drain() {
+              std::vector<Bind> v;
+              for (const auto& [key, n] : n_) v.push_back({key / 1000, key % 1000 - 10});
+              n_.clear();
+              return v;
+            }
+
+           private:
+            std::map<int, int> n_;
+          };
+
+          // ---- Sizes and hit tests ------------------------------------------------
+
+          // Radius in points, on a screen w x h, with the player's size setting.
+          inline float RadiusPts(float r, float w, float h, float scale) {
+            return std::max(22.f, r / 2048.f * std::min(w, h) * scale);
+          }
+
+          // The button whose centre is nearest the point, if the point is inside it (a
+          // little generously); else -1.
+          inline int HitTest(const Layout& l, float px, float py, float w, float h, float scale) {
+            int best = -1;
+            float bestD = 1e30f;
+            for (size_t i = 0; i < l.size(); i++) {
+              const float d = std::hypot(px - l[i].x * w, py - l[i].y * h);
+              if (d <= RadiusPts(l[i].r, w, h, scale) * 1.1f && d < bestD) {
+                best = int(i);
+                bestD = d;
+              }
+            }
+            return best;
+          }
+
+          // ---- The stick as WASD --------------------------------------------------
+
+          struct Dirs {
+            bool up = false, down = false, left = false, right = false;
+          };
+
+          // x, y: -1..1 (y down). On past 0.45, off below 0.25, so it does not flutter.
+          inline Dirs Hysteresis(Dirs now, float x, float y) {
+            auto f = [](bool on, float v) { return on ? v > 0.25f : v > 0.45f; };
+            now.up = f(now.up, -y);
+            now.down = f(now.down, y);
+            now.left = f(now.left, -x);
+            now.right = f(now.right, x);
+            return now;
+          }
+
+          }  // namespace gtaiv::touch
+          IB_FILE_END
+          cat > src/touch_options.h <<'IB_FILE_END'
+          // The touch controls' settings (the launcher's "Touch controls" section) and
+          // their defaults. Shared by launcher_ios.mm and touch_ios.mm; all are small
+          // integers in NSUserDefaults (the launcher's segmented rows store the index).
+          #pragma once
+
+          #import <UIKit/UIKit.h>
+
+          NSString* const kTouchLayoutModeKey = @"TouchLayoutMode";    // 0 input bridge (editable), 1 classic
+          NSString* const kTouchMoveKey = @"TouchMove";                // 0 left stick, 1 WASD keys
+          NSString* const kTouchLookKey = @"TouchLook";                // 0 right stick, 1 mouse
+          NSString* const kTouchOpacityKey = @"TouchOpacity";          // 20, 40, 60, 80 %
+          NSString* const kTouchSizeKey = @"TouchSize";                // 0.85, 1, 1.25, 1.5 times
+          NSString* const kTouchStickSizeKey = @"TouchStickSize";      // 100, 125, 155 points
+          NSString* const kTouchLookSpeedKey = @"TouchLookSpeed";      // slow .. fastest
+          NSString* const kTouchHapticsKey = @"TouchHaptics";
+          NSString* const kTouchEditButtonKey = @"TouchEditButton";    // 0 hidden, 1 shown
+          NSString* const kReadoutFpsKey = @"ReadoutFps";
+          NSString* const kReadoutStatusKey = @"ReadoutStatus";        // heat, battery, low power
+          NSString* const kReadoutCornerKey = @"ReadoutCorner";        // TL, TR, BL, BR
+          NSString* const kReadoutSizeKey = @"ReadoutSize";            // S, M, L
+          NSString* const kTouchLayoutDataKey = @"TouchLayoutData";    // the edited layouts (text)
+
+          static const float kTouchOpacities[] = {0.2f, 0.4f, 0.6f, 0.8f};
+          static const float kTouchSizes[] = {0.85f, 1.0f, 1.25f, 1.5f};
+          static const float kTouchStickSizes[] = {100, 125, 155};
+          // Points a second of finger travel for the camera at full: the lower, the faster.
+          static const float kTouchLookSpeeds[] = {1100, 840, 620, 460};
+          static const float kReadoutFonts[] = {11, 14, 18};
+
+          static inline void RegisterTouchDefaults(NSUserDefaults* d) {
+            // (A phone's buttons are small on its screen: they start larger there.)
+            const bool phone = UIDevice.currentDevice.userInterfaceIdiom == UIUserInterfaceIdiomPhone;
+            [d registerDefaults:@{
+              kTouchLayoutModeKey : @0, kTouchMoveKey : @0, kTouchLookKey : @0, kTouchOpacityKey : @1,
+              kTouchSizeKey : phone ? @2 : @1, kTouchStickSizeKey : @1, kTouchLookSpeedKey : @1,
+              kTouchHapticsKey : @1, kTouchEditButtonKey : @1, kReadoutFpsKey : @0, kReadoutStatusKey : @0,
+              kReadoutCornerKey : @2, kReadoutSizeKey : @1
+            }];
+          }
+
+          // The launcher's rows: (title, key, items).
+          static inline NSArray* TouchRows() {
+            return @[
+              @[ @"Layout", kTouchLayoutModeKey, @[ @"Input bridge", @"Classic" ] ],
+              @[ @"Move with", kTouchMoveKey, @[ @"Left stick", @"WASD keys" ] ],
+              @[ @"Look with", kTouchLookKey, @[ @"Right stick", @"Mouse" ] ],
+              @[ @"Button opacity", kTouchOpacityKey, @[ @"20%", @"40%", @"60%", @"80%" ] ],
+              @[ @"Button size", kTouchSizeKey, @[ @"Small", @"Normal", @"Large", @"Huge" ] ],
+              @[ @"Move stick size", kTouchStickSizeKey, @[ @"Small", @"Normal", @"Large" ] ],
+              @[ @"Camera speed", kTouchLookSpeedKey, @[ @"Slow", @"Normal", @"Fast", @"Fastest" ] ],
+              @[ @"Haptics", kTouchHapticsKey, @[ @"Off", @"On" ] ],
+              @[ @"Edit button in game", kTouchEditButtonKey, @[ @"Hide", @"Show" ] ],
+              @[ @"FPS counter", kReadoutFpsKey, @[ @"Off", @"On" ] ],
+              @[ @"Heat and battery", kReadoutStatusKey, @[ @"Off", @"On" ] ],
+              @[ @"Readout corner", kReadoutCornerKey, @[ @"Top left", @"Top right", @"Bottom left", @"Bottom right" ] ],
+              @[ @"Readout size", kReadoutSizeKey, @[ @"Small", @"Medium", @"Large" ] ],
+            ];
+          }
+          IB_FILE_END
+          cat > src/touch_ios.mm <<'IB_FILE_END'
+          // Touch controls on the iPad and iPhone: an overlay on the game's view that
+          // drives a virtual gamepad, and, where a button is bound to a key or a mouse
+          // button, the keyboard and mouse the game reads through SDL (the same events a
+          // real keyboard or mouse makes). The default "input bridge" layout is
+          // editable in game (the pencil at the top: drag buttons, resize them, add
+          // them, bind each to a gamepad button, a key or a mouse button); the
+          // "classic" layout is the fixed original. One layout on foot, one in a
+          // vehicle, one in the menus (bench.cpp says which). The left half of the
+          // screen is a stick that appears under the finger (or WASD), the right half
+          // moves the camera (the right stick or the mouse), the rest are buttons. A
+          // real controller hides it all and takes the virtual one's place;
+          // GTAIV_TOUCH=0 turns it off.
+          //
+          // Beside it, a small readout (frames a second, heat, battery) the launcher can
+          // switch on.
+
+          #import <UIKit/UIKit.h>
+
+          #include <SDL3/SDL.h>
+
+          #include <algorithm>
+          #include <atomic>
+          #include <cmath>
+          #include <cstdlib>
+          #include <string>
+          #include <unordered_map>
+          #include <vector>
+
+          #include "touch_model.h"
+          #include "touch_options.h"
+
+          using namespace gtaiv::touch;
+
+          namespace {
+
+          std::atomic<int> g_context{kMenu};
+
+          // The game's main loop calls GtaivTouchContext once each kFramesPerHook frames:
+          // the times of the last calls give the frame rate.
+          constexpr int kFramesPerHook = 10;
+          constexpr int kHookRing = 16;
+          std::atomic<double> g_hookTimes[kHookRing];
+          std::atomic<unsigned> g_hookCount{0};
+
+          struct Settings {
+            bool bridge = true, wasd = false, mouseLook = false, haptics = true, editButton = true;
+            float opacity = 0.4f, size = 1, stick = 125, lookFull = 840;
+            bool fps = false, status = false;
+            int corner = 2;
+            float font = 14;
+          };
+          Settings g_s;
+
+          constexpr float kLookFullSpeedBase = 840;
+
+          Settings LoadSettings() {
+            NSUserDefaults* d = NSUserDefaults.standardUserDefaults;
+            RegisterTouchDefaults(d);
+            auto pick = [&](NSString* key, const float* table, int n) {
+              return table[std::clamp<int>(int([d integerForKey:key]), 0, n - 1)];
+            };
+            Settings s;
+            s.bridge = [d integerForKey:kTouchLayoutModeKey] == 0;
+            s.wasd = [d integerForKey:kTouchMoveKey] == 1;
+            s.mouseLook = [d integerForKey:kTouchLookKey] == 1;
+            s.opacity = pick(kTouchOpacityKey, kTouchOpacities, 4);
+            s.size = pick(kTouchSizeKey, kTouchSizes, 4);
+            s.stick = pick(kTouchStickSizeKey, kTouchStickSizes, 3);
+            s.lookFull = pick(kTouchLookSpeedKey, kTouchLookSpeeds, 4);
+            s.haptics = [d integerForKey:kTouchHapticsKey] != 0;
+            s.editButton = [d integerForKey:kTouchEditButtonKey] != 0;
+            s.fps = [d integerForKey:kReadoutFpsKey] != 0;
+            s.status = [d integerForKey:kReadoutStatusKey] != 0;
+            s.corner = std::clamp<int>(int([d integerForKey:kReadoutCornerKey]), 0, 3);
+            s.font = pick(kReadoutSizeKey, kReadoutFonts, 3);
+            return s;
+          }
+
+          Layouts LoadLayouts() {
+            if (!g_s.bridge) return DefaultLayouts();
+            Layouts l;
+            NSString* text = [NSUserDefaults.standardUserDefaults stringForKey:kTouchLayoutDataKey];
+            if (text.length && Parse(text.UTF8String, &l)) return l;
+            return DefaultLayouts();
+          }
+
+          void SaveLayouts(const Layouts* l) {  // nullptr: forget the edits
+            NSUserDefaults* d = NSUserDefaults.standardUserDefaults;
+            if (!l) [d removeObjectForKey:kTouchLayoutDataKey];
+            else [d setObject:@(Serialize(*l).c_str()) forKey:kTouchLayoutDataKey];
+          }
+
+          Sint16 Axis(CGFloat v) { return Sint16(std::clamp(v, -1.0, 1.0) * 32767); }
+
+          SDL_Joystick* g_pad = nullptr;
+
+          void AttachPad() {
+            if (g_pad) return;
+            SDL_VirtualJoystickDesc d;
+            SDL_INIT_INTERFACE(&d);
+            d.type = SDL_JOYSTICK_TYPE_GAMEPAD;
+            d.naxes = SDL_GAMEPAD_AXIS_COUNT;
+            d.nbuttons = SDL_GAMEPAD_BUTTON_COUNT;
+            d.name = "Touch Controls";
+            const SDL_JoystickID id = SDL_AttachVirtualJoystick(&d);
+            g_pad = id ? SDL_OpenJoystick(id) : nullptr;
+            if (!g_pad) SDL_Log("touch controls: %s", SDL_GetError());
+          }
+
+          void DetachPad() {
+            if (!g_pad) return;
+            const SDL_JoystickID id = SDL_GetJoystickID(g_pad);
+            SDL_CloseJoystick(g_pad);
+            SDL_DetachVirtualJoystick(id);
+            g_pad = nullptr;
+          }
+
+          bool RealPad() {
+            int n = 0;
+            SDL_JoystickID* ids = SDL_GetGamepads(&n);
+            bool real = false;
+            for (int i = 0; ids && i < n; i++) real = real || !SDL_IsJoystickVirtual(ids[i]);
+            SDL_free(ids);
+            return real;
+          }
+
+          // ---- Keyboard and mouse, as SDL events the game's window loop reads ----
+
+          Bus g_bus;  // (main thread only)
+          float g_pointerX = -1, g_pointerY = -1;
+
+          SDL_Window* GameWindow() {
+            int n = 0;
+            SDL_Window** w = SDL_GetWindows(&n);
+            SDL_Window* first = (w && n > 0) ? w[0] : nullptr;
+            SDL_free(w);
+            return first;
+          }
+
+          SDL_WindowID GameWindowId() {
+            SDL_Window* w = GameWindow();
+            return w ? SDL_GetWindowID(w) : 0;
+          }
+
+          void ClampPointer() {
+            int w = 0, h = 0;
+            if (SDL_Window* win = GameWindow()) SDL_GetWindowSize(win, &w, &h);
+            if (w <= 0 || h <= 0) return;
+            if (g_pointerX < 0) g_pointerX = w / 2.f;
+            if (g_pointerY < 0) g_pointerY = h / 2.f;
+            g_pointerX = std::clamp(g_pointerX, 0.f, float(w - 1));
+            g_pointerY = std::clamp(g_pointerY, 0.f, float(h - 1));
+          }
+
+          void PushKey(int scancode, bool down) {
+            SDL_Event e;
+            SDL_zero(e);
+            e.type = down ? SDL_EVENT_KEY_DOWN : SDL_EVENT_KEY_UP;
+            e.key.windowID = GameWindowId();
+            e.key.scancode = SDL_Scancode(scancode);
+            e.key.key = SDL_GetKeyFromScancode(SDL_Scancode(scancode), SDL_KMOD_NONE, false);
+            e.key.down = down;
+            SDL_PushEvent(&e);
+          }
+
+          void PushMouseButton(int button, bool down) {
+            ClampPointer();
+            SDL_Event e;
+            SDL_zero(e);
+            e.type = down ? SDL_EVENT_MOUSE_BUTTON_DOWN : SDL_EVENT_MOUSE_BUTTON_UP;
+            e.button.windowID = GameWindowId();
+            e.button.button = Uint8(button);
+            e.button.down = down;
+            e.button.clicks = 1;
+            e.button.x = g_pointerX;
+            e.button.y = g_pointerY;
+            SDL_PushEvent(&e);
+          }
+
+          void PushWheel(int dir) {
+            ClampPointer();
+            SDL_Event e;
+            SDL_zero(e);
+            e.type = SDL_EVENT_MOUSE_WHEEL;
+            e.wheel.windowID = GameWindowId();
+            e.wheel.y = float(dir);
+            e.wheel.direction = SDL_MOUSEWHEEL_NORMAL;
+            e.wheel.mouse_x = g_pointerX;
+            e.wheel.mouse_y = g_pointerY;
+            SDL_PushEvent(&e);
+          }
+
+          void PushMouseMove(float dx, float dy) {
+            ClampPointer();
+            const float ox = g_pointerX, oy = g_pointerY;
+            g_pointerX += dx;
+            g_pointerY += dy;
+            ClampPointer();
+            SDL_Event e;
+            SDL_zero(e);
+            e.type = SDL_EVENT_MOUSE_MOTION;
+            e.motion.windowID = GameWindowId();
+            e.motion.x = g_pointerX;
+            e.motion.y = g_pointerY;
+            e.motion.xrel = dx;
+            e.motion.yrel = dy;
+            (void)ox;
+            (void)oy;
+            SDL_PushEvent(&e);
+          }
+
+          void Raw(const Bind& b, bool down) {
+            switch (b.kind) {
+              case kPad:
+                if (!g_pad) return;
+                if (b.code == kLeftTrigger) SDL_SetJoystickVirtualAxis(g_pad, SDL_GAMEPAD_AXIS_LEFT_TRIGGER, down ? 32767 : 0);
+                else if (b.code == kRightTrigger) SDL_SetJoystickVirtualAxis(g_pad, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER, down ? 32767 : 0);
+                else if (b.code >= 0 && b.code < SDL_GAMEPAD_BUTTON_COUNT) SDL_SetJoystickVirtualButton(g_pad, b.code, down);
+                break;
+              case kKey: PushKey(b.code, down); break;
+              case kMouse:
+                if (b.code == kWheelUp || b.code == kWheelDown) {
+                  if (down) PushWheel(b.code == kWheelUp ? 1 : -1);
+                } else {
+                  PushMouseButton(b.code, down);
+                }
+                break;
+              default: break;
+            }
+          }
+
+          // (Two buttons can press the same thing: held while either is.)
+          void Fire(const Bind& b, bool down) {
+            if (down ? g_bus.Down(b) : g_bus.Up(b)) Raw(b, down);
+          }
+
+          void LiftEverything() {
+            for (const Bind& b : g_bus.Drain()) Raw(b, false);
+            if (!g_pad) return;
+            for (int i = 0; i < SDL_GAMEPAD_BUTTON_COUNT; i++) SDL_SetJoystickVirtualButton(g_pad, i, false);
+            for (int i = 0; i < SDL_GAMEPAD_AXIS_COUNT; i++) SDL_SetJoystickVirtualAxis(g_pad, i, 0);
+          }
+
+          NSString* Str(const std::string& s) { return [NSString stringWithUTF8String:s.c_str()] ?: @"?"; }
+
+          const char* const kContextNames[kContextCount] = {"On foot", "Vehicle", "Menus"};
+
+          }  // namespace
+
+          // ---- The list the bind picker shows ----
+
+          @interface GtaivBindList : NSObject <UITableViewDataSource, UITableViewDelegate>
+          @property int kind;
+          @property Bind current;
+          @property(copy) void (^onPick)(Bind);
+          @end
+
+          @implementation GtaivBindList
+          - (NSInteger)tableView:(UITableView*)t numberOfRowsInSection:(NSInteger)s {
+            return NSInteger(Choices(self.kind).size());
+          }
+          - (UITableViewCell*)tableView:(UITableView*)t cellForRowAtIndexPath:(NSIndexPath*)ip {
+            UITableViewCell* cell = [t dequeueReusableCellWithIdentifier:@"c"];
+            if (!cell) cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:@"c"];
+            const Choice& c = Choices(self.kind)[ip.row];
+            cell.textLabel.text = @(c.name);
+            cell.textLabel.textColor = UIColor.whiteColor;
+            cell.backgroundColor = [UIColor colorWithWhite:0.12 alpha:1];
+            const Bind cur = self.current;
+            cell.accessoryType = (cur.kind == self.kind && cur.code == c.code) ? UITableViewCellAccessoryCheckmark : UITableViewCellAccessoryNone;
+            cell.tintColor = UIColor.systemOrangeColor;
+            return cell;
+          }
+          - (void)tableView:(UITableView*)t didSelectRowAtIndexPath:(NSIndexPath*)ip {
+            const Choice& c = Choices(self.kind)[ip.row];
+            if (self.onPick) self.onPick(Bind{self.kind, c.code});
+          }
+          @end
+
+          // ---- The overlay ----
+
+          @interface GtaivTouchView : UIView
+          - (void)tick;
+          @end
+
+          @implementation GtaivTouchView {
+            struct Track {
+              int button = -1;  // index in the layout; else the stick (left) or the camera (right)
+              bool left = false;
+              CGPoint start{}, at{}, last{}, grab{};
+            };
+            std::unordered_map<void*, Track> _tracks;
+            NSMutableArray<UIView*>* _buttons;
+            NSMutableArray<UILabel*>* _labels;
+            Layouts _layouts;
+            std::vector<char> _latched;
+            Dirs _dirs;
+            int _ctx;  // the layout shown; -1: none yet
+            UIView* _ring;
+            UIView* _knob;
+            CGSize _laidOutFor;
+            CGFloat _lookX, _lookY;
+            CFTimeInterval _lastTick;
+            UIImpactFeedbackGenerator* _haptic;
+
+            // Editing
+            BOOL _edit;
+            int _editCtx;
+            int _sel;
+            BOOL _resetArmed;
+            UIButton* _pencil;
+            NSArray<UIButton*>* _row1;
+            NSArray<UIButton*>* _row2;
+            UILabel* _info;
+            UIView* _picker;
+            UISegmentedControl* _kindSeg;
+            UITableView* _pickTable;
+            GtaivBindList* _pickList;
+          }
+
+          - (instancetype)initWithFrame:(CGRect)frame {
+            if ((self = [super initWithFrame:frame])) {
+              self.backgroundColor = UIColor.clearColor;
+              self.multipleTouchEnabled = YES;
+              self.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+              _buttons = [NSMutableArray array];
+              _labels = [NSMutableArray array];
+              _layouts = LoadLayouts();
+              _ctx = -1;
+              _sel = -1;
+              _ring = [self circle:NO];
+              _knob = [self circle:NO];
+              _ring.hidden = _knob.hidden = YES;
+              [self addSubview:_ring];
+              [self addSubview:_knob];
+              if (g_s.haptics) {
+                _haptic = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight];
+                [_haptic prepare];
+              }
+              if (g_s.bridge && g_s.editButton) [self buildEditUI];
+            }
+            return self;
+          }
+
+          - (UIView*)circle:(BOOL)main {
+            UIView* v = [UIView new];
+            v.userInteractionEnabled = NO;
+            v.backgroundColor = (main ? UIColor.systemOrangeColor : UIColor.blackColor);
+            v.layer.borderColor = UIColor.whiteColor.CGColor;
+            v.layer.borderWidth = 2;
+            v.alpha = g_s.opacity;
+            return v;
+          }
+
+          - (CGFloat)radiusOf:(const Button&)b {
+            const CGSize s = self.bounds.size;
+            return RadiusPts(b.r, float(s.width), float(s.height), g_s.size);
+          }
+
+          - (CGPoint)placeOf:(const Button&)b {
+            const CGSize s = self.bounds.size;
+            return CGPointMake(b.x * s.width, b.y * s.height);
+          }
+
+          - (CGFloat)pressedAlpha {
+            return std::min<CGFloat>(1, g_s.opacity + 0.35);
+          }
+
+          - (Layout&)curLayout {
+            return _layouts.ctx[std::clamp(_ctx, 0, int(kContextCount) - 1)];
+          }
+
+          - (void)fire:(const Bind&)b down:(bool)down {
+            Fire(b, down);
+          }
+
+          - (void)releaseAll {
+            LiftEverything();
+            _dirs = Dirs();
+            _tracks.clear();
+            _ring.hidden = _knob.hidden = YES;
+          }
+
+          // ---- Drawing the buttons
+
+          - (void)styleButton:(int)i {
+            const Button& b = [self curLayout][i];
+            UIView* v = _buttons[i];
+            const BOOL on = i < int(_latched.size()) && _latched[i];
+            v.alpha = on ? [self pressedAlpha] : g_s.opacity;
+            v.layer.borderColor = (_edit && i == _sel ? UIColor.systemYellowColor : UIColor.whiteColor).CGColor;
+            v.layer.borderWidth = (_edit && i == _sel) ? 4 : 2;
+            UILabel* l = _labels[i];
+            NSString* name = Str(b.label);
+            l.text = _edit ? [NSString stringWithFormat:@"%@\n%@", name, Str(ShortName(b.bind))] : name;
+          }
+
+          - (void)showLayout:(int)ctx {
+            [self releaseAll];
+            for (UIView* v in _buttons) [v removeFromSuperview];
+            [_buttons removeAllObjects];
+            [_labels removeAllObjects];
+            _ctx = ctx;
+            _laidOutFor = self.bounds.size;
+            _latched.assign([self curLayout].size(), 0);
+            for (const Button& b : [self curLayout]) {
+              UIView* v = [self circle:b.main];
+              const CGFloat r = [self radiusOf:b];
+              const CGPoint c = [self placeOf:b];
+              v.frame = CGRectMake(c.x - r, c.y - r, 2 * r, 2 * r);
+              v.layer.cornerRadius = r;
+              UILabel* l = [[UILabel alloc] initWithFrame:v.bounds];
+              l.numberOfLines = 3;
+              l.textAlignment = NSTextAlignmentCenter;
+              l.textColor = UIColor.whiteColor;
+              l.font = [UIFont systemFontOfSize:std::clamp<CGFloat>(r * 0.42, 11, 24) weight:UIFontWeightSemibold];
+              l.adjustsFontSizeToFitWidth = YES;
+              l.minimumScaleFactor = 0.5;
+              // (Drawn at full strength: the circle's alpha is the button's, not the words'.)
+              [v addSubview:l];
+              [self insertSubview:v belowSubview:_ring];
+              [_buttons addObject:v];
+              [_labels addObject:l];
+            }
+            for (size_t i = 0; i < _buttons.count; i++) [self styleButton:int(i)];
+            [self layoutEditUI];
+          }
+
+          // ---- Touches
+
+          - (void)touchesBegan:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)event {
+            if (_ctx < 0) return;
+            const CGSize size = self.bounds.size;
+            for (UITouch* touch in touches) {
+              const CGPoint p = [touch locationInView:self];
+              Track t;
+              t.start = t.at = t.last = p;
+              t.button = HitTest([self curLayout], float(p.x), float(p.y), float(size.width), float(size.height), g_s.size);
+              if (_edit) {
+                _sel = t.button;
+                if (t.button >= 0) {
+                  const CGPoint c = [self placeOf:[self curLayout][t.button]];
+                  t.grab = CGPointMake(c.x - p.x, c.y - p.y);
+                }
+                _tracks[(__bridge void*)touch] = t;
+                for (size_t i = 0; i < _buttons.count; i++) [self styleButton:int(i)];
+                [self updateEditUI];
+                continue;
+              }
+              t.left = t.button < 0 && p.x < size.width / 2;
+              _tracks[(__bridge void*)touch] = t;
+              if (t.button >= 0) {
+                const Button& b = [self curLayout][t.button];
+                if (_haptic) [_haptic impactOccurred];
+                if (b.latch) {
+                  _latched[t.button] = !_latched[t.button];
+                  [self fire:b.bind down:_latched[t.button]];
+                } else {
+                  [self fire:b.bind down:true];
+                  _buttons[t.button].alpha = [self pressedAlpha];
+                }
+                [self styleButtonKeepingPress:t.button];
+              } else if (t.left) {
+                const CGFloat R = g_s.stick;
+                _ring.frame = CGRectMake(p.x - R, p.y - R, 2 * R, 2 * R);
+                _ring.layer.cornerRadius = R;
+                _knob.bounds = CGRectMake(0, 0, 90, 90);
+                _knob.layer.cornerRadius = 45;
+                _knob.center = p;
+                _ring.hidden = _knob.hidden = NO;
+              }
+            }
+          }
+
+          - (void)styleButtonKeepingPress:(int)i {
+            const BOOL on = _latched[i];
+            if (!on && _buttons[i].alpha == [self pressedAlpha]) return;
+            [self styleButton:i];
+          }
+
+          - (void)touchesMoved:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)event {
+            const CGSize size = self.bounds.size;
+            for (UITouch* touch in touches) {
+              auto it = _tracks.find((__bridge void*)touch);
+              if (it == _tracks.end()) continue;
+              Track& t = it->second;
+              t.at = [touch locationInView:self];
+              if (_edit) {
+                if (t.button >= 0 && t.button < int(_buttons.count)) {
+                  Button& b = [self curLayout][t.button];
+                  b.x = float(std::clamp((t.at.x + t.grab.x) / size.width, 0.0, 1.0));
+                  b.y = float(std::clamp((t.at.y + t.grab.y) / size.height, 0.0, 1.0));
+                  _buttons[t.button].center = [self placeOf:b];
+                }
+                continue;
+              }
+              if (t.left) {
+                const CGFloat R = g_s.stick;
+                CGFloat dx = t.at.x - t.start.x, dy = t.at.y - t.start.y;
+                const CGFloat len = std::hypot(dx, dy);
+                if (len > R) {
+                  dx *= R / len;
+                  dy *= R / len;
+                }
+                _knob.center = CGPointMake(t.start.x + dx, t.start.y + dy);
+                [self moveStickX:dx / R y:dy / R];
+              }
+            }
+          }
+
+          - (void)moveStickX:(CGFloat)x y:(CGFloat)y {
+            if (g_s.wasd) {
+              const Dirs now = Hysteresis(_dirs, float(x), float(y));
+              auto set = [&](bool was, bool is, char c) {
+                if (was != is) [self fire:Bind{kKey, SDL_SCANCODE_A + (c - 'A')} down:is];
+              };
+              set(_dirs.up, now.up, 'W');
+              set(_dirs.left, now.left, 'A');
+              set(_dirs.down, now.down, 'S');
+              set(_dirs.right, now.right, 'D');
+              _dirs = now;
+            } else if (g_pad) {
+              SDL_SetJoystickVirtualAxis(g_pad, SDL_GAMEPAD_AXIS_LEFTX, Axis(x));
+              SDL_SetJoystickVirtualAxis(g_pad, SDL_GAMEPAD_AXIS_LEFTY, Axis(y));
+            }
+          }
+
+          - (void)end:(NSSet<UITouch*>*)touches {
+            for (UITouch* touch in touches) {
+              auto it = _tracks.find((__bridge void*)touch);
+              if (it == _tracks.end()) continue;
+              const Track t = it->second;
+              _tracks.erase(it);
+              if (_edit) {
+                if (t.button >= 0) [self save];
+                continue;
+              }
+              if (t.button >= 0) {
+                const Button& b = [self curLayout][t.button];
+                if (!b.latch) {
+                  [self fire:b.bind down:false];
+                  _buttons[t.button].alpha = g_s.opacity;
+                }
+              } else if (t.left) {
+                _ring.hidden = _knob.hidden = YES;
+                [self moveStickX:0 y:0];
+              }
+            }
+          }
+
+          - (void)touchesEnded:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)event { [self end:touches]; }
+          - (void)touchesCancelled:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)event { [self end:touches]; }
+
+          // Each frame: the right layout for the moment, and the camera from how fast the
+          // finger went since the last one. On the stick it is eased so that a stopped
+          // finger stops it; by the mouse it is the distance moved. Both by the time
+          // since the last tick, so the camera feels the same at any frame rate.
+          - (void)tick {
+            const int want = _edit ? _editCtx : g_context.load();
+            if (want != _ctx || !CGSizeEqualToSize(_laidOutFor, self.bounds.size)) [self showLayout:want];
+            const CFTimeInterval now = CACurrentMediaTime();
+            const CGFloat dt = _lastTick > 0 ? std::max<CGFloat>(now - _lastTick, 1.0 / 240) : 1.0 / 60;
+            _lastTick = now;
+            if (_edit) return;
+            CGFloat dx = 0, dy = 0;
+            for (auto& [key, t] : _tracks) {
+              if (t.button >= 0 || t.left) continue;
+              dx += t.at.x - t.last.x;
+              dy += t.at.y - t.last.y;
+              t.last = t.at;
+            }
+            if (g_s.mouseLook && _ctx != kMenu) {
+              // (A pad's stick and the mouse look at the same speed at the default setting.)
+              const CGFloat gain = kLookFullSpeedBase / g_s.lookFull * 1.5;
+              if (dx != 0 || dy != 0) PushMouseMove(float(dx * gain), float(dy * gain));
+              return;
+            }
+            const CGFloat ease = 1 - std::pow(0.5, dt * 60);  // a half each 60th of a second
+            _lookX += (dx / (g_s.lookFull * dt) - _lookX) * ease;
+            _lookY += (dy / (g_s.lookFull * dt) - _lookY) * ease;
+            if (g_pad) {
+              SDL_SetJoystickVirtualAxis(g_pad, SDL_GAMEPAD_AXIS_RIGHTX, Axis(_lookX));
+              SDL_SetJoystickVirtualAxis(g_pad, SDL_GAMEPAD_AXIS_RIGHTY, Axis(_lookY));
+            }
+          }
+
+          // ---- The editor
+
+          - (UIButton*)chip:(NSString*)title tag:(NSInteger)tag {
+            UIButton* b = [UIButton buttonWithType:UIButtonTypeSystem];
+            [b setTitle:title forState:UIControlStateNormal];
+            [b setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
+            b.titleLabel.font = [UIFont systemFontOfSize:15 weight:UIFontWeightSemibold];
+            b.backgroundColor = [UIColor colorWithWhite:0.1 alpha:0.9];
+            b.layer.cornerRadius = 10;
+            b.layer.borderWidth = 1;
+            b.layer.borderColor = [UIColor colorWithWhite:1 alpha:0.5].CGColor;
+            b.tag = tag;
+            [b addTarget:self action:@selector(chipTapped:) forControlEvents:UIControlEventTouchUpInside];
+            [self addSubview:b];
+            return b;
+          }
+
+          - (void)buildEditUI {
+            _pencil = [self chip:@"✎" tag:1];
+            _row1 = @[ [self chip:@"Done" tag:2], [self chip:@"Add" tag:3], [self chip:@"On foot" tag:4], [self chip:@"Reset" tag:5] ];
+            _row2 = @[ [self chip:@"Bind" tag:6], [self chip:@"−" tag:7], [self chip:@"+" tag:8], [self chip:@"Hold: off" tag:9],
+                       [self chip:@"Delete" tag:10] ];
+            _info = [UILabel new];
+            _info.textColor = UIColor.whiteColor;
+            _info.textAlignment = NSTextAlignmentCenter;
+            _info.font = [UIFont systemFontOfSize:14 weight:UIFontWeightMedium];
+            _info.backgroundColor = [UIColor colorWithWhite:0.1 alpha:0.8];
+            _info.layer.cornerRadius = 8;
+            _info.layer.masksToBounds = YES;
+            _info.userInteractionEnabled = NO;
+            [self addSubview:_info];
+            [self updateEditUI];
+          }
+
+          - (CGFloat)topInset {
+            return self.window ? self.safeAreaInsets.top : 0;
+          }
+
+          - (void)placeRow:(NSArray<UIButton*>*)row y:(CGFloat)y {
+            CGFloat total = 6 * (row.count - 1);
+            for (UIButton* b in row) {
+              const CGSize s = [b sizeThatFits:CGSizeMake(300, 36)];
+              b.frame = CGRectMake(0, 0, std::max<CGFloat>(s.width + 24, 44), 36);
+              total += b.frame.size.width;
+            }
+            CGFloat x = (self.bounds.size.width - total) / 2;
+            for (UIButton* b in row) {
+              b.frame = CGRectMake(x, y, b.frame.size.width, 36);
+              x += b.frame.size.width + 6;
+            }
+          }
+
+          - (void)layoutEditUI {
+            if (!_pencil) return;
+            const CGFloat top = [self topInset] + 6;
+            _pencil.frame = CGRectMake((self.bounds.size.width - 44) / 2, top, 44, 36);
+            [self placeRow:_row1 y:top];
+            [self placeRow:_row2 y:top + 42];
+            _info.frame = CGRectMake((self.bounds.size.width - 360) / 2, top + 84, 360, 28);
+            if (_picker) {
+              const CGSize s = self.bounds.size;
+              const CGFloat w = std::min<CGFloat>(420, s.width - 40), h = std::min<CGFloat>(380, s.height - 40);
+              _picker.frame = CGRectMake((s.width - w) / 2, (s.height - h) / 2, w, h);
+              _kindSeg.frame = CGRectMake(10, 10, w - 20, 32);
+              _pickTable.frame = CGRectMake(0, 52, w, h - 52);
+            }
+          }
+
+          - (void)updateEditUI {
+            if (!_pencil) return;
+            _pencil.hidden = _edit;
+            for (UIButton* b in _row1) b.hidden = !_edit;
+            const BOOL has = _edit && _sel >= 0 && _sel < int([self curLayout].size());
+            for (UIButton* b in _row2) b.hidden = !has;
+            _info.hidden = !_edit;
+            [_row1[2] setTitle:@(kContextNames[_editCtx]) forState:UIControlStateNormal];
+            [_row1[3] setTitle:_resetArmed ? @"Sure?" : @"Reset" forState:UIControlStateNormal];
+            if (has) {
+              const Button& b = [self curLayout][_sel];
+              [_row2[3] setTitle:b.latch ? @"Hold: on" : @"Hold: off" forState:UIControlStateNormal];
+              _info.text = [NSString stringWithFormat:@"%@ → %@", Str(b.label), Str(BindName(b.bind))];
+            } else {
+              _info.text = @"Drag a button, or tap one to change it";
+            }
+            [self layoutEditUI];
+            self.backgroundColor = _edit ? [UIColor colorWithWhite:0 alpha:0.25] : UIColor.clearColor;
+          }
+
+          - (void)save {
+            SaveLayouts(&_layouts);
+          }
+
+          - (void)disarmReset {
+            _resetArmed = NO;
+            [self updateEditUI];
+          }
+
+          - (void)chipTapped:(UIButton*)sender {
+            const BOOL has = _sel >= 0 && _sel < int([self curLayout].size());
+            switch (sender.tag) {
+              case 1:  // the pencil
+                [self releaseAll];
+                _edit = YES;
+                _editCtx = std::clamp(g_context.load(), 0, int(kContextCount) - 1);
+                _sel = -1;
+                _ctx = -1;  // (tick shows the layout)
+                break;
+              case 2:  // done
+                [self closePicker];
+                [self save];
+                _edit = NO;
+                _sel = -1;
+                _ctx = -1;
+                break;
+              case 3: {  // add
+                if ([self curLayout].size() >= 40) break;
+                Button b;
+                b.bind = {kPad, SDL_GAMEPAD_BUTTON_SOUTH};
+                b.label = ShortName(b.bind);
+                b.x = 0.5f;
+                b.y = 0.5f;
+                b.r = 90;
+                [self curLayout].push_back(b);
+                _sel = int([self curLayout].size()) - 1;
+                _ctx = -1;
+                [self save];
+                [self openPicker];
+                break;
+              }
+              case 4:  // the other layout
+                [self closePicker];
+                _editCtx = (_editCtx + 1) % kContextCount;
+                _sel = -1;
+                _ctx = -1;
+                break;
+              case 5:  // reset: twice
+                if (!_resetArmed) {
+                  _resetArmed = YES;
+                  [self performSelector:@selector(disarmReset) withObject:nil afterDelay:3];
+                } else {
+                  _resetArmed = NO;
+                  _layouts = DefaultLayouts();
+                  SaveLayouts(nullptr);
+                  _sel = -1;
+                  _ctx = -1;
+                }
+                break;
+              case 6:
+                if (has) [self openPicker];
+                break;
+              case 7:
+              case 8:
+                if (has) {
+                  Button& b = [self curLayout][_sel];
+                  b.r = std::clamp(b.r + (sender.tag == 8 ? 15.f : -15.f), kMinR, kMaxR);
+                  _ctx = -1;
+                  [self save];
+                }
+                break;
+              case 9:
+                if (has) {
+                  Button& b = [self curLayout][_sel];
+                  b.latch = !b.latch;
+                  [self save];
+                }
+                break;
+              case 10:
+                if (has) {
+                  [self closePicker];
+                  Layout& l = [self curLayout];
+                  l.erase(l.begin() + _sel);
+                  _sel = -1;
+                  _ctx = -1;
+                  [self save];
+                }
+                break;
+              default: break;
+            }
+            [self updateEditUI];
+          }
+
+          - (void)openPicker {
+            if (_sel < 0 || _sel >= int([self curLayout].size())) return;
+            [self closePicker];
+            const Bind cur = [self curLayout][_sel].bind;
+            _picker = [UIView new];
+            _picker.backgroundColor = [UIColor colorWithWhite:0.08 alpha:0.97];
+            _picker.layer.cornerRadius = 14;
+            _picker.layer.masksToBounds = YES;
+            _kindSeg = [[UISegmentedControl alloc] initWithItems:@[ @"Gamepad", @"Keyboard", @"Mouse" ]];
+            _kindSeg.selectedSegmentIndex = std::clamp(cur.kind, 1, 3) - 1;
+            [_kindSeg addTarget:self action:@selector(kindChanged:) forControlEvents:UIControlEventValueChanged];
+            _pickList = [GtaivBindList new];
+            _pickList.kind = std::clamp(cur.kind, 1, 3);
+            _pickList.current = cur;
+            __weak GtaivTouchView* weak = self;
+            _pickList.onPick = ^(Bind b) { [weak picked:b]; };
+            _pickTable = [[UITableView alloc] initWithFrame:CGRectZero style:UITableViewStylePlain];
+            _pickTable.dataSource = _pickList;
+            _pickTable.delegate = _pickList;
+            _pickTable.backgroundColor = UIColor.clearColor;
+            [_picker addSubview:_kindSeg];
+            [_picker addSubview:_pickTable];
+            [self addSubview:_picker];
+            [self layoutEditUI];
+          }
+
+          - (void)kindChanged:(UISegmentedControl*)seg {
+            _pickList.kind = int(seg.selectedSegmentIndex) + 1;
+            [_pickTable reloadData];
+          }
+
+          - (void)picked:(Bind)b {
+            if (_sel >= 0 && _sel < int([self curLayout].size())) {
+              Button& btn = [self curLayout][_sel];
+              // A name that only said the old binding follows the new one; a name the
+              // player or the layout chose (Fire, Jump) stays.
+              if (btn.label == ShortName(btn.bind) || btn.label == BindName(btn.bind) || btn.label.empty()) btn.label = ShortName(b);
+              btn.bind = b;
+              [self save];
+            }
+            [self closePicker];
+            _ctx = -1;
+            [self updateEditUI];
+          }
+
+          - (void)closePicker {
+            [_picker removeFromSuperview];
+            _picker = nil;
+            _kindSeg = nil;
+            _pickTable = nil;
+            _pickList = nil;
+          }
+
+          @end
+
+          // ---- The readout: frames a second, heat, battery ----
+
+          @interface GtaivTouchDriver : NSObject
+          @property(strong) GtaivTouchView* view;
+          @property(strong) UILabel* readout;
+          @property CFTimeInterval readoutAt;
+          - (void)frame:(CADisplayLink*)link;
+          @end
+
+          @implementation GtaivTouchDriver
+
+          - (UIView*)topView {
+            for (UIScene* scene in UIApplication.sharedApplication.connectedScenes)
+              if ([scene isKindOfClass:UIWindowScene.class])
+                for (UIWindow* w in ((UIWindowScene*)scene).windows)
+                  if (w.isKeyWindow && w.rootViewController.view) return w.rootViewController.view;
+            return nil;
+          }
+
+          // Frames a second, from the times of the last calls of GtaivTouchContext.
+          static int GameFps() {
+            const unsigned n = g_hookCount.load();
+            if (n < 2) return -1;
+            const int k = int(std::min<unsigned>(n - 1, kHookRing - 3));
+            const double t1 = g_hookTimes[(n - 1) % kHookRing].load();
+            const double t0 = g_hookTimes[(n - 1 - k) % kHookRing].load();
+            if (CACurrentMediaTime() - t1 > 2 || t1 <= t0) return -1;  // (not running: a loading screen, a pause)
+            return int(std::lround(kFramesPerHook * k / (t1 - t0)));
+          }
+
+          - (void)updateReadout:(UIView*)top {
+            if (!g_s.fps && !g_s.status) {
+              self.readout.hidden = YES;
+              return;
+            }
+            const CFTimeInterval now = CACurrentMediaTime();
+            if (self.readout && now - self.readoutAt < 0.5 && self.readout.superview == top) return;
+            self.readoutAt = now;
+            if (!self.readout) {
+              self.readout = [UILabel new];
+              self.readout.numberOfLines = 0;
+              self.readout.userInteractionEnabled = NO;
+              self.readout.backgroundColor = [UIColor colorWithWhite:0 alpha:0.5];
+              self.readout.layer.cornerRadius = 6;
+              self.readout.layer.masksToBounds = YES;
+              self.readout.font = [UIFont monospacedDigitSystemFontOfSize:g_s.font weight:UIFontWeightSemibold];
+              if (g_s.status) UIDevice.currentDevice.batteryMonitoringEnabled = YES;
+            }
+            if (self.readout.superview != top) [top addSubview:self.readout];
+            self.readout.hidden = NO;
+            NSMutableArray<NSString*>* lines = [NSMutableArray array];
+            UIColor* color = UIColor.whiteColor;
+            if (g_s.fps) {
+              const int fps = GameFps();
+              [lines addObject:fps < 0 ? @"-- fps" : [NSString stringWithFormat:@"%d fps", fps]];
+            }
+            if (g_s.status) {
+              NSString* heat = @"Nominal";
+              switch (NSProcessInfo.processInfo.thermalState) {
+                case NSProcessInfoThermalStateFair: heat = @"Fair"; color = UIColor.systemYellowColor; break;
+                case NSProcessInfoThermalStateSerious: heat = @"Serious"; color = UIColor.systemOrangeColor; break;
+                case NSProcessInfoThermalStateCritical: heat = @"Critical"; color = UIColor.systemRedColor; break;
+                default: break;
+              }
+              [lines addObject:[NSString stringWithFormat:@"Heat: %@", heat]];
+              const float level = UIDevice.currentDevice.batteryLevel;
+              const UIDeviceBatteryState state = UIDevice.currentDevice.batteryState;
+              NSString* charging = (state == UIDeviceBatteryStateCharging || state == UIDeviceBatteryStateFull) ? @" (charging)" : @"";
+              [lines addObject:level < 0 ? @"Battery: --" : [NSString stringWithFormat:@"Battery: %d%%%@", int(std::lround(level * 100)), charging]];
+              if (NSProcessInfo.processInfo.lowPowerModeEnabled) [lines addObject:@"Low Power Mode"];
+            }
+            self.readout.textColor = color;
+            self.readout.text = [lines componentsJoinedByString:@"\n"];
+            const CGSize fit = [self.readout sizeThatFits:CGSizeMake(300, 200)];
+            const CGSize size = CGSizeMake(fit.width + 12, fit.height + 6);
+            const UIEdgeInsets safe = top.safeAreaInsets;
+            const CGFloat m = 8;
+            const BOOL right = g_s.corner == 1 || g_s.corner == 3, bottom = g_s.corner >= 2;
+            const CGFloat x = right ? top.bounds.size.width - safe.right - m - size.width : safe.left + m;
+            const CGFloat y = bottom ? top.bounds.size.height - safe.bottom - m - size.height : safe.top + m;
+            self.readout.frame = CGRectMake(x, y, size.width, size.height);
+          }
+
+          - (void)frame:(CADisplayLink*)link {
+            if (!(SDL_WasInit(SDL_INIT_VIDEO) & SDL_INIT_VIDEO)) return;
+            UIView* top = [self topView];
+            if (top) [self updateReadout:top];
+            if (!(SDL_WasInit(SDL_INIT_GAMEPAD) & SDL_INIT_GAMEPAD)) return;  // (the game's first look at pads)
+            const bool real = RealPad();
+            if (real) DetachPad();
+            else AttachPad();
+            if (!self.view) {
+              if (!top) return;
+              self.view = [[GtaivTouchView alloc] initWithFrame:top.bounds];
+              [top addSubview:self.view];
+            }
+            // (The readout stays above the buttons, and visible with a real pad.)
+            if (self.readout.superview == top) [top bringSubviewToFront:self.readout];
+            self.view.hidden = real;
+            if (!real) [self.view tick];
+          }
+
+          @end
+
+          // main.cpp: once the launcher is gone.
+          void GtaivTouchStart() {
+            if (const char* e = std::getenv("GTAIV_TOUCH"); e && *e == '0') return;
+            g_s = LoadSettings();
+            static GtaivTouchDriver* driver = [GtaivTouchDriver new];
+            CADisplayLink* link = [CADisplayLink displayLinkWithTarget:driver selector:@selector(frame:)];
+            link.preferredFrameRateRange = CAFrameRateRangeMake(30, 60, 60);
+            [link addToRunLoop:NSRunLoop.mainRunLoop forMode:NSDefaultRunLoopMode];
+          }
+
+          // bench.cpp, from the game's main loop (each kFramesPerHook frames).
+          void GtaivTouchContext(bool in_game, bool in_vehicle, bool menu) {
+            g_context.store(!in_game || menu ? kMenu : in_vehicle ? kInVehicle : kOnFoot);
+            const unsigned n = g_hookCount.load();
+            g_hookTimes[n % kHookRing].store(CACurrentMediaTime());
+            g_hookCount.store(n + 1);
+          }
+          IB_FILE_END
+          cat > "$RUNNER_TEMP/patch_launcher.py" <<'IB_PY_END'
+          import sys
+          p=sys.argv[1]
+          s=open(p).read()
+          def rep(old,new):
+              global s
+              assert s.count(old)==1, old
+              s=s.replace(old,new)
+          rep('#include "launcher_options.h"\n','#include "launcher_options.h"\n#include "touch_options.h"\n')
+          rep('kGraphics, kFixesSection, kSectionCount, kShaders }','kGraphics, kTouchSection, kFixesSection, kSectionCount, kShaders }')
+          rep('    case kFixesSection: return @"Fixes";\n','    case kTouchSection: return @"Touch controls";\n    case kFixesSection: return @"Fixes";\n')
+          rep('  // An episode\'s folder the game will not take,','''  if (s == kTouchSection)
+              return @"Input bridge: tap the pencil at the top of the screen in game to move, resize, add and re-bind "
+                     @"buttons to gamepad buttons, keyboard keys or mouse buttons. Changes apply on the next start.";
+            // An episode\'s folder the game will not take,''')
+          rep('    case kFixesSection: return ShownFixCount();\n','    case kTouchSection: return TouchRows().count + 1;  // the last row resets the edited layout\n    case kFixesSection: return ShownFixCount();\n')
+          rep('  NSString* key;\n  if (ip.section == kGame ||','''  if (ip.section == kTouchSection && ip.row == NSInteger(TouchRows().count)) {
+              cell.textLabel.text = @"Reset edited touch layout";
+              cell.textLabel.textColor = UIColor.systemRedColor;
+              cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+              return cell;
+            }
+            NSString* key;
+            if (ip.section == kGame ||''')
+          rep('''  if (ip.section == kGraphics) {
+              NSArray* row = GraphicsRows()[ip.row];''','''  if (ip.section == kGraphics || ip.section == kTouchSection) {
+              NSArray* row = ip.section == kTouchSection ? TouchRows()[ip.row] : GraphicsRows()[ip.row];''')
+          rep('''  if (ip.section != kGame || ip.row != NSInteger(GameRows().count) || !self.shaderPreparation.canCompile) return;''','''  if (ip.section == kTouchSection && ip.row == NSInteger(TouchRows().count)) {
+              [_d removeObjectForKey:kTouchLayoutDataKey];
+              return;
+            }
+            if (ip.section != kGame || ip.row != NSInteger(GameRows().count) || !self.shaderPreparation.canCompile) return;''')
+          rep('''    RegisterDefaults(d);
+          #if TARGET_OS_TV''','''    RegisterDefaults(d);
+              RegisterTouchDefaults(d);
+          #if TARGET_OS_TV''')
+          open(p,'w').write(s)
+          IB_PY_END
+          python3 -I "$RUNNER_TEMP/patch_launcher.py" src/launcher_ios.mm
+          git status --short
+          echo "input bridge: installed"
 
       - name: Lifter (Mac build, first pass)
         working-directory: lpm
