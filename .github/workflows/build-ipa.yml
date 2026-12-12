@@ -94,7 +94,8 @@ jobs:
         run: |
           # Replaces src/touch_ios.mm with an editable "input bridge" layout (the default):
           # on-screen buttons bound to gamepad buttons, keyboard keys or mouse buttons, edited in
-          # game with the pencil at the top. Adds a "Touch controls" section to the launcher
+          # game with the pencil at the top. By default the game is shown only a keyboard and mouse
+          # (no virtual controller); the launcher can show it a gamepad instead. Adds a "Touch controls" section to the launcher
           # (opacity, size, haptics, FPS counter, heat and battery readout, ...).
           # Refuses to run if upstream changed the two files it replaces or edits: use the
           # default "ref" (the commit this was written against), or untick "input_bridge".
@@ -135,12 +136,16 @@ jobs:
 
           // x, y: 0..1 across the screen, y from the top. r: the radius on a screen 2048
           // high; it scales with the screen's shorter side.
+          enum Shape { kCircle, kSquare, kWide, kTall, kShapeCount };
+          constexpr const char* kShapeNames[kShapeCount] = {"Circle", "Square", "Wide", "Tall"};
+
           struct Button {
             std::string label;
             float x = 0.5f, y = 0.5f, r = 90;
             Bind bind;
             bool latch = false;  // a tap holds it until the next tap
             bool main = false;   // drawn in the accent colour
+            int shape = kCircle;
           };
           using Layout = std::vector<Button>;
           struct Layouts {
@@ -160,7 +165,33 @@ jobs:
             return b;
           }
 
-          inline Layouts DefaultLayouts() {
+          // The gamepad layouts (km false), or the same buttons bound to the keyboard and mouse
+          // (km true; PC GTA IV's usual keys, all editable).
+          constexpr int Kc(char c) { return SDL_SCANCODE_A + (c - 'A'); }
+
+          inline Layouts KeyboardMouseLayouts() {
+            constexpr int K = kKey, M = kMouse;
+            Layouts l;
+            l.ctx[kOnFoot] = {Def("Fire", 2430, 520, 135, M, SDL_BUTTON_LEFT, true),  Def("Aim", 2150, 330, 115, M, SDL_BUTTON_RIGHT, true),
+                              Def("Run", 2470, 240, 115, K, SDL_SCANCODE_SPACE, false), Def("Jump", 2130, 640, 95, K, SDL_SCANCODE_LSHIFT, false),
+                              Def("Enter", 2360, 800, 95, K, Kc('F'), false),         Def("Cover", 2600, 790, 85, K, Kc('Q'), false),
+                              Def("Reload", 1890, 470, 85, K, Kc('R'), false),        Def("Crouch", 1880, 240, 75, K, Kc('C'), false),
+                              Def("Weapon", 1640, 150, 70, M, kWheelUp, false),       Def("Phone", 2600, 1720, 70, K, SDL_SCANCODE_UP, false),
+                              Def("Menu", 2600, 1920, 60, K, SDL_SCANCODE_ESCAPE, false), Def("Map", 130, 1920, 60, K, SDL_SCANCODE_ESCAPE, false)};
+            l.ctx[kInVehicle] = {Def("Gas", 2430, 400, 150, K, Kc('W'), true),         Def("Brake", 2110, 280, 130, K, Kc('S'), true),
+                                 Def("Hand brake", 2110, 610, 105, K, SDL_SCANCODE_SPACE, false), Def("Exit", 2470, 760, 95, K, Kc('F'), false),
+                                 Def("Horn", 1830, 400, 80, K, Kc('E'), false),        Def("Radio", 1620, 160, 75, M, kWheelUp, false),
+                                 Def("Look back", 1830, 160, 75, K, Kc('C'), false),   Def("Camera", 2600, 1500, 70, K, Kc('V'), false),
+                                 Def("Phone", 2600, 1720, 70, K, SDL_SCANCODE_UP, false), Def("Menu", 2600, 1920, 60, K, SDL_SCANCODE_ESCAPE, false),
+                                 Def("Map", 130, 1920, 60, K, SDL_SCANCODE_ESCAPE, false)};
+            l.ctx[kMenu] = {Def("Accept", 2430, 400, 135, K, SDL_SCANCODE_RETURN, true), Def("Back", 2110, 280, 115, K, SDL_SCANCODE_BACKSPACE, false),
+                            Def("Prev", 1830, 160, 75, K, Kc('Q'), false),               Def("Next", 2110, 560, 75, K, Kc('E'), false),
+                            Def("Menu", 2600, 1920, 60, K, SDL_SCANCODE_ESCAPE, false)};
+            return l;
+          }
+
+          inline Layouts DefaultLayouts(bool km = false) {
+            if (km) return KeyboardMouseLayouts();
             constexpr int P = kPad;
             constexpr int A = SDL_GAMEPAD_BUTTON_SOUTH, B = SDL_GAMEPAD_BUTTON_EAST, X = SDL_GAMEPAD_BUTTON_WEST,
                           Y = SDL_GAMEPAD_BUTTON_NORTH, LS = SDL_GAMEPAD_BUTTON_LEFT_STICK,
@@ -228,7 +259,7 @@ jobs:
               o << "C" << c << "\n";
               for (const Button& b : l.ctx[c])
                 o << Escape(b.label) << "|" << b.x << "|" << b.y << "|" << b.r << "|" << b.bind.kind << "|" << b.bind.code
-                  << "|" << (b.latch ? 1 : 0) << "|" << (b.main ? 1 : 0) << "\n";
+                  << "|" << (b.latch ? 1 : 0) << "|" << (b.main ? 1 : 0) << "|" << b.shape << "\n";
             }
             return o.str();
           }
@@ -273,12 +304,15 @@ jobs:
               }
               if (ctx < 0) return false;
               const std::vector<std::string> f = Split(s, '|');
-              if (f.size() != 8) return false;
+              if (f.size() != 8 && f.size() != 9) return false;  // (8: saved before shapes)
               Button b;
               double x, y, r, kind, code, latch, main;
               if (!Unescape(f[0], &b.label) || !ToNum(f[1], &x) || !ToNum(f[2], &y) || !ToNum(f[3], &r) || !ToNum(f[4], &kind) ||
                   !ToNum(f[5], &code) || !ToNum(f[6], &latch) || !ToNum(f[7], &main))
                 return false;
+              double shape = 0;
+              if (f.size() == 9 && (!ToNum(f[8], &shape) || shape < 0 || shape >= kShapeCount)) return false;
+              b.shape = int(shape);
               if (kind < kNone || kind > kMouse || code < -2 || code > 500) return false;
               if (b.label.size() > 40 || l.ctx[ctx].size() >= 40) return false;
               b.x = float(std::clamp(x, 0.0, 1.0));
@@ -422,12 +456,27 @@ jobs:
 
           // The button whose centre is nearest the point, if the point is inside it (a
           // little generously); else -1.
+          // Half the width and height of a button of radius r (points): a circle and a square are 2r
+          // across, the wide and the tall one 2.8r by 1.4r, about the same area.
+          inline void HalfSize(int shape, float r, float* hw, float* hh) {
+            *hw = shape == kWide ? 1.4f * r : shape == kTall ? 0.7f * r : r;
+            *hh = shape == kWide ? 0.7f * r : shape == kTall ? 1.4f * r : r;
+          }
+
+          // How far into the button the point is, 0 at its centre and 1 at its edge (more: outside).
+          inline float Depth(const Button& b, float px, float py, float w, float h, float scale) {
+            float hw, hh;
+            HalfSize(b.shape, RadiusPts(b.r, w, h, scale), &hw, &hh);
+            const float dx = px - b.x * w, dy = py - b.y * h;
+            return b.shape == kCircle ? std::hypot(dx, dy) / hw : std::max(std::fabs(dx) / hw, std::fabs(dy) / hh);
+          }
+
           inline int HitTest(const Layout& l, float px, float py, float w, float h, float scale) {
             int best = -1;
             float bestD = 1e30f;
             for (size_t i = 0; i < l.size(); i++) {
-              const float d = std::hypot(px - l[i].x * w, py - l[i].y * h);
-              if (d <= RadiusPts(l[i].r, w, h, scale) * 1.1f && d < bestD) {
+              const float d = Depth(l[i], px, py, w, h, scale);
+              if (d <= 1.1f && d < bestD) {  // (a little generously)
                 best = int(i);
                 bestD = d;
               }
@@ -462,8 +511,7 @@ jobs:
           #import <UIKit/UIKit.h>
 
           NSString* const kTouchLayoutModeKey = @"TouchLayoutMode";    // 0 input bridge (editable), 1 classic
-          NSString* const kTouchMoveKey = @"TouchMove";                // 0 left stick, 1 WASD keys
-          NSString* const kTouchLookKey = @"TouchLook";                // 0 right stick, 1 mouse
+          NSString* const kTouchDeviceKey = @"TouchDevice";            // what the game sees: 0 keyboard and mouse only, 1 a gamepad
           NSString* const kTouchOpacityKey = @"TouchOpacity";          // 20, 40, 60, 80 %
           NSString* const kTouchSizeKey = @"TouchSize";                // 0.85, 1, 1.25, 1.5 times
           NSString* const kTouchStickSizeKey = @"TouchStickSize";      // 100, 125, 155 points
@@ -474,7 +522,8 @@ jobs:
           NSString* const kReadoutStatusKey = @"ReadoutStatus";        // heat, battery, low power
           NSString* const kReadoutCornerKey = @"ReadoutCorner";        // TL, TR, BL, BR
           NSString* const kReadoutSizeKey = @"ReadoutSize";            // S, M, L
-          NSString* const kTouchLayoutDataKey = @"TouchLayoutData";    // the edited layouts (text)
+          NSString* const kTouchLayoutDataKey = @"TouchLayoutData";    // the edited gamepad layouts (text)
+          NSString* const kTouchLayoutDataKmKey = @"TouchLayoutDataKM";  // the edited keyboard and mouse layouts
 
           static const float kTouchOpacities[] = {0.2f, 0.4f, 0.6f, 0.8f};
           static const float kTouchSizes[] = {0.85f, 1.0f, 1.25f, 1.5f};
@@ -487,7 +536,7 @@ jobs:
             // (A phone's buttons are small on its screen: they start larger there.)
             const bool phone = UIDevice.currentDevice.userInterfaceIdiom == UIUserInterfaceIdiomPhone;
             [d registerDefaults:@{
-              kTouchLayoutModeKey : @0, kTouchMoveKey : @0, kTouchLookKey : @0, kTouchOpacityKey : @1,
+              kTouchLayoutModeKey : @0, kTouchDeviceKey : @0, kTouchOpacityKey : @1,
               kTouchSizeKey : phone ? @2 : @1, kTouchStickSizeKey : @1, kTouchLookSpeedKey : @1,
               kTouchHapticsKey : @1, kTouchEditButtonKey : @1, kReadoutFpsKey : @0, kReadoutStatusKey : @0,
               kReadoutCornerKey : @2, kReadoutSizeKey : @1
@@ -498,8 +547,7 @@ jobs:
           static inline NSArray* TouchRows() {
             return @[
               @[ @"Layout", kTouchLayoutModeKey, @[ @"Input bridge", @"Classic" ] ],
-              @[ @"Move with", kTouchMoveKey, @[ @"Left stick", @"WASD keys" ] ],
-              @[ @"Look with", kTouchLookKey, @[ @"Right stick", @"Mouse" ] ],
+              @[ @"Game sees", kTouchDeviceKey, @[ @"Keyboard + mouse", @"Gamepad" ] ],
               @[ @"Button opacity", kTouchOpacityKey, @[ @"20%", @"40%", @"60%", @"80%" ] ],
               @[ @"Button size", kTouchSizeKey, @[ @"Small", @"Normal", @"Large", @"Huge" ] ],
               @[ @"Move stick size", kTouchStickSizeKey, @[ @"Small", @"Normal", @"Large" ] ],
@@ -559,7 +607,7 @@ jobs:
           std::atomic<unsigned> g_hookCount{0};
 
           struct Settings {
-            bool bridge = true, wasd = false, mouseLook = false, haptics = true, editButton = true;
+            bool bridge = true, pad = false, haptics = true, editButton = true;  // pad: the game is shown a gamepad
             float opacity = 0.4f, size = 1, stick = 125, lookFull = 840;
             bool fps = false, status = false;
             int corner = 2;
@@ -577,8 +625,9 @@ jobs:
             };
             Settings s;
             s.bridge = [d integerForKey:kTouchLayoutModeKey] == 0;
-            s.wasd = [d integerForKey:kTouchMoveKey] == 1;
-            s.mouseLook = [d integerForKey:kTouchLookKey] == 1;
+            // (The classic layout is the stock gamepad one. Otherwise the game is shown a gamepad only if asked
+            // to: with keyboard and mouse only, it sees no controller at all, and plays as on a PC.)
+            s.pad = !s.bridge || [d integerForKey:kTouchDeviceKey] == 1;
             s.opacity = pick(kTouchOpacityKey, kTouchOpacities, 4);
             s.size = pick(kTouchSizeKey, kTouchSizes, 4);
             s.stick = pick(kTouchStickSizeKey, kTouchStickSizes, 3);
@@ -592,18 +641,29 @@ jobs:
             return s;
           }
 
+          NSString* LayoutKey() { return g_s.pad ? kTouchLayoutDataKey : kTouchLayoutDataKmKey; }
+
           Layouts LoadLayouts() {
-            if (!g_s.bridge) return DefaultLayouts();
+            if (!g_s.bridge) return DefaultLayouts(false);
             Layouts l;
-            NSString* text = [NSUserDefaults.standardUserDefaults stringForKey:kTouchLayoutDataKey];
+            NSString* text = [NSUserDefaults.standardUserDefaults stringForKey:LayoutKey()];
             if (text.length && Parse(text.UTF8String, &l)) return l;
-            return DefaultLayouts();
+            return DefaultLayouts(!g_s.pad);
           }
 
           void SaveLayouts(const Layouts* l) {  // nullptr: forget the edits
             NSUserDefaults* d = NSUserDefaults.standardUserDefaults;
-            if (!l) [d removeObjectForKey:kTouchLayoutDataKey];
-            else [d setObject:@(Serialize(*l).c_str()) forKey:kTouchLayoutDataKey];
+            if (!l) [d removeObjectForKey:LayoutKey()];
+            else [d setObject:@(Serialize(*l).c_str()) forKey:LayoutKey()];
+          }
+
+          // Whether the game should see a gamepad: asked for, or some button is bound to one.
+          bool g_needPad = true;
+          void WorkOutNeedPad(const Layouts& l) {
+            bool need = g_s.pad;
+            for (const Layout& c : l.ctx)
+              for (const Button& b : c) need = need || b.bind.kind == kPad;
+            g_needPad = need;
           }
 
           Sint16 Axis(CGFloat v) { return Sint16(std::clamp(v, -1.0, 1.0) * 32767); }
@@ -842,6 +902,7 @@ jobs:
               _buttons = [NSMutableArray array];
               _labels = [NSMutableArray array];
               _layouts = LoadLayouts();
+              WorkOutNeedPad(_layouts);
               _ctx = -1;
               _sel = -1;
               _ring = [self circle:NO];
@@ -922,14 +983,16 @@ jobs:
             for (const Button& b : [self curLayout]) {
               UIView* v = [self circle:b.main];
               const CGFloat r = [self radiusOf:b];
+              float hw, hh;
+              HalfSize(b.shape, float(r), &hw, &hh);
               const CGPoint c = [self placeOf:b];
-              v.frame = CGRectMake(c.x - r, c.y - r, 2 * r, 2 * r);
-              v.layer.cornerRadius = r;
+              v.frame = CGRectMake(c.x - hw, c.y - hh, 2 * hw, 2 * hh);
+              v.layer.cornerRadius = b.shape == kCircle ? hw : std::min(hw, hh) * 0.35;
               UILabel* l = [[UILabel alloc] initWithFrame:v.bounds];
               l.numberOfLines = 3;
               l.textAlignment = NSTextAlignmentCenter;
               l.textColor = UIColor.whiteColor;
-              l.font = [UIFont systemFontOfSize:std::clamp<CGFloat>(r * 0.42, 11, 24) weight:UIFontWeightSemibold];
+              l.font = [UIFont systemFontOfSize:std::clamp<CGFloat>(std::min<CGFloat>(hw, hh) * 0.42, 11, 24) weight:UIFontWeightSemibold];
               l.adjustsFontSizeToFitWidth = YES;
               l.minimumScaleFactor = 0.5;
               // (Drawn at full strength: the circle's alpha is the button's, not the words'.)
@@ -1025,15 +1088,17 @@ jobs:
           }
 
           - (void)moveStickX:(CGFloat)x y:(CGFloat)y {
-            if (g_s.wasd) {
+            if (!g_s.pad) {
+              // The keyboard: WASD, and the arrow keys in the menus.
               const Dirs now = Hysteresis(_dirs, float(x), float(y));
-              auto set = [&](bool was, bool is, char c) {
-                if (was != is) [self fire:Bind{kKey, SDL_SCANCODE_A + (c - 'A')} down:is];
+              const bool menu = _ctx == kMenu;
+              auto set = [&](bool was, bool is, int code) {
+                if (was != is) [self fire:Bind{kKey, code} down:is];
               };
-              set(_dirs.up, now.up, 'W');
-              set(_dirs.left, now.left, 'A');
-              set(_dirs.down, now.down, 'S');
-              set(_dirs.right, now.right, 'D');
+              set(_dirs.up, now.up, menu ? SDL_SCANCODE_UP : Kc('W'));
+              set(_dirs.left, now.left, menu ? SDL_SCANCODE_LEFT : Kc('A'));
+              set(_dirs.down, now.down, menu ? SDL_SCANCODE_DOWN : Kc('S'));
+              set(_dirs.right, now.right, menu ? SDL_SCANCODE_RIGHT : Kc('D'));
               _dirs = now;
             } else if (g_pad) {
               SDL_SetJoystickVirtualAxis(g_pad, SDL_GAMEPAD_AXIS_LEFTX, Axis(x));
@@ -1085,7 +1150,7 @@ jobs:
               dy += t.at.y - t.last.y;
               t.last = t.at;
             }
-            if (g_s.mouseLook && _ctx != kMenu) {
+            if (!g_s.pad && _ctx != kMenu) {
               // (A pad's stick and the mouse look at the same speed at the default setting.)
               const CGFloat gain = kLookFullSpeedBase / g_s.lookFull * 1.5;
               if (dx != 0 || dy != 0) PushMouseMove(float(dx * gain), float(dy * gain));
@@ -1121,7 +1186,7 @@ jobs:
             _pencil = [self chip:@"✎" tag:1];
             _row1 = @[ [self chip:@"Done" tag:2], [self chip:@"Add" tag:3], [self chip:@"On foot" tag:4], [self chip:@"Reset" tag:5] ];
             _row2 = @[ [self chip:@"Bind" tag:6], [self chip:@"−" tag:7], [self chip:@"+" tag:8], [self chip:@"Hold: off" tag:9],
-                       [self chip:@"Delete" tag:10] ];
+                       [self chip:@"Circle" tag:11], [self chip:@"Delete" tag:10] ];
             _info = [UILabel new];
             _info.textColor = UIColor.whiteColor;
             _info.textAlignment = NSTextAlignmentCenter;
@@ -1180,6 +1245,7 @@ jobs:
             if (has) {
               const Button& b = [self curLayout][_sel];
               [_row2[3] setTitle:b.latch ? @"Hold: on" : @"Hold: off" forState:UIControlStateNormal];
+              [_row2[4] setTitle:@(kShapeNames[b.shape]) forState:UIControlStateNormal];
               _info.text = [NSString stringWithFormat:@"%@ → %@", Str(b.label), Str(BindName(b.bind))];
             } else {
               _info.text = @"Drag a button, or tap one to change it";
@@ -1190,6 +1256,7 @@ jobs:
 
           - (void)save {
             SaveLayouts(&_layouts);
+            WorkOutNeedPad(_layouts);
           }
 
           - (void)disarmReset {
@@ -1241,8 +1308,9 @@ jobs:
                   [self performSelector:@selector(disarmReset) withObject:nil afterDelay:3];
                 } else {
                   _resetArmed = NO;
-                  _layouts = DefaultLayouts();
+                  _layouts = g_s.bridge ? DefaultLayouts(!g_s.pad) : DefaultLayouts(false);
                   SaveLayouts(nullptr);
+                  WorkOutNeedPad(_layouts);
                   _sel = -1;
                   _ctx = -1;
                 }
@@ -1263,6 +1331,14 @@ jobs:
                 if (has) {
                   Button& b = [self curLayout][_sel];
                   b.latch = !b.latch;
+                  [self save];
+                }
+                break;
+              case 11:  // the next shape
+                if (has) {
+                  Button& b = [self curLayout][_sel];
+                  b.shape = (b.shape + 1) % kShapeCount;
+                  _ctx = -1;
                   [self save];
                 }
                 break;
@@ -1424,8 +1500,9 @@ jobs:
             UIView* top = [self topView];
             if (top) [self updateReadout:top];
             if (!(SDL_WasInit(SDL_INIT_GAMEPAD) & SDL_INIT_GAMEPAD)) return;  // (the game's first look at pads)
+            // (With keyboard and mouse only there is no virtual pad: the game sees no controller.)
             const bool real = RealPad();
-            if (real) DetachPad();
+            if (real || !g_needPad) DetachPad();
             else AttachPad();
             if (!self.view) {
               if (!top) return;
@@ -1471,7 +1548,7 @@ jobs:
           rep('    case kFixesSection: return @"Fixes";\n','    case kTouchSection: return @"Touch controls";\n    case kFixesSection: return @"Fixes";\n')
           rep('  // An episode\'s folder the game will not take,','''  if (s == kTouchSection)
               return @"Input bridge: tap the pencil at the top of the screen in game to move, resize, add and re-bind "
-                     @"buttons to gamepad buttons, keyboard keys or mouse buttons. Changes apply on the next start.";
+                     @"buttons to gamepad buttons, keyboard keys or mouse buttons. Changes apply on the next start. With \\"Keyboard + mouse\\" the game is shown no controller at all.";
             // An episode\'s folder the game will not take,''')
           rep('    case kFixesSection: return ShownFixCount();\n','    case kTouchSection: return TouchRows().count + 1;  // the last row resets the edited layout\n    case kFixesSection: return ShownFixCount();\n')
           rep('  NSString* key;\n  if (ip.section == kGame ||','''  if (ip.section == kTouchSection && ip.row == NSInteger(TouchRows().count)) {
@@ -1487,6 +1564,7 @@ jobs:
               NSArray* row = ip.section == kTouchSection ? TouchRows()[ip.row] : GraphicsRows()[ip.row];''')
           rep('''  if (ip.section != kGame || ip.row != NSInteger(GameRows().count) || !self.shaderPreparation.canCompile) return;''','''  if (ip.section == kTouchSection && ip.row == NSInteger(TouchRows().count)) {
               [_d removeObjectForKey:kTouchLayoutDataKey];
+              [_d removeObjectForKey:kTouchLayoutDataKmKey];
               return;
             }
             if (ip.section != kGame || ip.row != NSInteger(GameRows().count) || !self.shaderPreparation.canCompile) return;''')
