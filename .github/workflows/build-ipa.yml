@@ -2,7 +2,7 @@
 # Builds an UNSIGNED Liberty Pro Max .ipa (iPhone/iPad, arm64) for LiveContainer.
 #
 # Where GTAIV.7z (your GTAIV.exe 1.0.8.0, 7-Zip) comes from, first that applies:
-#   a) the run's "gtaiv_url" box, b) the secret GTAIV_URL, c) GTAIV.7z in the root of this repo.
+#   a) GTAIV.7z in the root of this repo (removed again after a good build), else b) the run's "gtaiv_url" box, c) the secret GTAIV_URL.
 #   The URL can be a Gofile link (https://gofile.io/d/XXXX) or a direct link to the file.
 #   If the 7z has a password: secret GTAIV_PASS.
 # PUBLIC repo: the run's logs and artifacts are visible to everyone who is logged in to GitHub, and
@@ -30,6 +30,8 @@ jobs:
   build:
     runs-on: macos-15          # Apple silicon
     timeout-minutes: 240
+    permissions:
+      contents: write          # to remove GTAIV.7z from the repo after a good build
     env:
       BUNDLE_ID: io.github.libertypromax
     steps:
@@ -64,11 +66,13 @@ jobs:
           GTAIV_PASS: ${{ secrets.GTAIV_PASS }}
           GTAIV_URL_SECRET: ${{ secrets.GTAIV_URL }}
           GTAIV_URL_INPUT: ${{ inputs.gtaiv_url }}
+          REPO_PRIVATE: ${{ github.event.repository.private }}
         run: |
           mkdir -p "$RUNNER_TEMP/game"
           url="${GTAIV_URL_INPUT:-$GTAIV_URL_SECRET}"
           if [ -n "$GTAIV_PASS" ]; then echo "::add-mask::$GTAIV_PASS"; fi
-          if [ -n "$url" ]; then
+          # GTAIV.7z in the repo root wins; a link is used only when there is no such file
+          if [ ! -f GTAIV.7z ] && [ -n "$url" ]; then
             echo "::add-mask::$url"
             id="${url##*/}"; id="${id%%[?#]*}"
             echo "::add-mask::$id"
@@ -136,6 +140,10 @@ jobs:
             exit 1
           fi
           ls -l "$src"
+          if [ "$src" = GTAIV.7z ] && [ "$REPO_PRIVATE" = "false" ] && [ -z "$GTAIV_PASS" ]; then
+            echo "::error::This repo is PUBLIC and GTAIV.7z is in it, but the secret GTAIV_PASS is not set: the file would be open to everyone. Remove GTAIV.7z from the repo, protect it with a password (7-Zip, AES-256, Encrypt file names), upload it again and set GTAIV_PASS."
+            exit 1
+          fi
           head -c 6 "$src" | od -An -tx1 | grep -q '37 7a bc af 27 1c' || { echo "that file is not a 7z (a Gofile or login page instead of the file?)"; exit 1; }
           # -p only when the GTAIV_PASS secret is set (works with or without a password)
           7zz x -y ${GTAIV_PASS:+-p"$GTAIV_PASS"} -o"$RUNNER_TEMP/game" "$src"
@@ -2485,3 +2493,12 @@ jobs:
           path: ${{ steps.protect.outputs.file }}
           retention-days: 3
           if-no-files-found: error
+
+      - name: Remove GTAIV.7z from the repo (after a good build)
+        if: ${{ success() && hashFiles('GTAIV.7z') != '' }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git rm -q GTAIV.7z
+          git commit -q -m "Remove GTAIV.7z after build"
+          git push
