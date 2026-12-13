@@ -1,13 +1,23 @@
 # .github/workflows/build-ipa.yml
 # Builds an UNSIGNED Liberty Pro Max .ipa (iPhone/iPad, arm64) for LiveContainer.
 #
-# GTAIV.7z (your GTAIV.exe 1.0.8.0, 7-Zip) must be in the root of this repo; it is removed again
-#   after a good build. If it has a password: secret GTAIV_PASS.
+# Works in a PRIVATE or a PUBLIC repo (public repos get free Actions minutes; private ones are capped).
+#
+# One-time setup:
+#   1. Put GTAIV.7z (your GTAIV.exe 1.0.8.0, 7-Zip, AES-256 password, "Encrypt file names" on)
+#      in the root of this repo.
+#   2. Settings > Secrets and variables > Actions > New repository secret:
+#        GTAIV_PASS = the password of GTAIV.7z   (required in a PUBLIC repo)
+#        IPA_PASS   = a password for the finished .ipa   (required in a PUBLIC repo)
+#      In a private repo both are optional (no IPA_PASS: the artifact is the plain .ipa).
+#   3. Actions tab > "Build Liberty Pro Max IPA" > Run workflow (not Re-run).
+#   4. Download the artifact "LibertyProMax-ipa" when it finishes. With IPA_PASS it holds
+#      LibertyProMax-ipa.7z: unpack it with the same password to get the .ipa.
+#
 # PUBLIC repo: the run's logs and artifacts are visible to everyone who is logged in to GitHub, and
-#   the .ipa holds code derived from your game. So the build then REFUSES to upload unless the
-#   secret IPA_PASS is set; the artifact is then a password-protected 7z. Protect GTAIV.7z with a
-#   password too (secret GTAIV_PASS) .
-# Run: Actions tab > "Build Liberty Pro Max IPA" > Run workflow (not Re-run).
+#   the .ipa holds code derived from your game. So in a public repo the build refuses to start
+#   unless GTAIV_PASS and IPA_PASS are both set, and GTAIV.7z is deleted from the repo after a good
+#   build. (Deleting it does not erase git history: the password is what protects the file.)
 name: Build Liberty Pro Max IPA
 
 on:
@@ -26,11 +36,25 @@ jobs:
     runs-on: macos-15          # Apple silicon
     timeout-minutes: 240
     permissions:
-      contents: write          # to remove GTAIV.7z from the repo after a good build
+      contents: write          # to remove GTAIV.7z from a public repo after a good build
     env:
       BUNDLE_ID: io.github.libertypromax
     steps:
-      - name: Checkout this repo
+      - name: Safety check (public repo needs both passwords)
+        env:
+          REPO_PRIVATE: ${{ github.event.repository.private }}
+          GTAIV_PASS: ${{ secrets.GTAIV_PASS }}
+          IPA_PASS: ${{ secrets.IPA_PASS }}
+        run: |
+          if [ "$REPO_PRIVATE" = "false" ]; then
+            [ -n "$GTAIV_PASS" ] || { echo "::error::This repo is PUBLIC: set the secret GTAIV_PASS (the password of GTAIV.7z) before running."; exit 1; }
+            [ -n "$IPA_PASS" ] || { echo "::error::This repo is PUBLIC: set the secret IPA_PASS (a password for the finished .ipa) before running; the artifact would be open to everyone otherwise."; exit 1; }
+            echo "public repo: GTAIV_PASS and IPA_PASS are set"
+          else
+            echo "private repo"
+          fi
+
+      - name: Checkout this repo (holds GTAIV.7z)
         uses: actions/checkout@v4
 
       - name: Fetch upstream source
@@ -59,7 +83,6 @@ jobs:
       - name: Unpack your GTAIV.exe
         env:
           GTAIV_PASS: ${{ secrets.GTAIV_PASS }}
-          REPO_PRIVATE: ${{ github.event.repository.private }}
         run: |
           mkdir -p "$RUNNER_TEMP/game"
           if [ -n "$GTAIV_PASS" ]; then echo "::add-mask::$GTAIV_PASS"; fi
@@ -68,10 +91,6 @@ jobs:
             exit 1
           fi
           ls -l GTAIV.7z
-          if [ "$REPO_PRIVATE" = "false" ] && [ -z "$GTAIV_PASS" ]; then
-            echo "::error::This repo is PUBLIC and GTAIV.7z is in it, but the secret GTAIV_PASS is not set: the file would be open to everyone. Remove GTAIV.7z from the repo, protect it with a password (7-Zip, AES-256, Encrypt file names), upload it again and set GTAIV_PASS."
-            exit 1
-          fi
           python3 -I -c 'import sys; sys.exit(0 if open("GTAIV.7z","rb").read(6)==b"7z\xbc\xaf\x27\x1c" else 1)' || { echo "GTAIV.7z is not a 7z file"; exit 1; }
           # -p only when the GTAIV_PASS secret is set (works with or without a password)
           7zz x -y ${GTAIV_PASS:+-p"$GTAIV_PASS"} -o"$RUNNER_TEMP/game" GTAIV.7z
@@ -495,7 +514,6 @@ jobs:
               return true;
             }
             bool Held(const Bind& b) const { return n_.count(b.Key()) != 0; }
-            size_t Count() const { return n_.size(); }
             // Everything held, forgotten: the caller lifts each one.
             std::vector<Bind> Drain() {
               std::vector<Bind> v;
@@ -776,53 +794,17 @@ jobs:
           Bus g_bus;  // (main thread only)
           float g_pointerX = -1, g_pointerY = -1;
 
-          // The window the game reads: the one with the keyboard focus, else the biggest one that is shown
-          // (not just the first of the list: if the game ever makes another window, the first may be a
-          // different one, and the runtime drops events whose window it does not know).
           SDL_Window* GameWindow() {
-            if (SDL_Window* f = SDL_GetKeyboardFocus()) return f;
             int n = 0;
             SDL_Window** w = SDL_GetWindows(&n);
-            SDL_Window* best = nullptr;
-            long bestArea = -1;
-            for (int i = 0; w && i < n; i++) {
-              if (SDL_GetWindowFlags(w[i]) & SDL_WINDOW_HIDDEN) continue;
-              int ww = 0, hh = 0;
-              SDL_GetWindowSize(w[i], &ww, &hh);
-              const long area = long(ww) * long(hh);
-              if (area > bestArea) {
-                bestArea = area;
-                best = w[i];
-              }
-            }
-            if (!best && w && n > 0) best = w[0];
+            SDL_Window* first = (w && n > 0) ? w[0] : nullptr;
             SDL_free(w);
-            return best;
+            return first;
           }
 
           SDL_WindowID GameWindowId() {
-            static SDL_WindowID last = 0;
             SDL_Window* w = GameWindow();
-            const SDL_WindowID id = w ? SDL_GetWindowID(w) : 0;
-            if (id != last) {
-              std::fprintf(stderr, "[touch] input window is now %u (was %u)\n", unsigned(id), unsigned(last));
-              last = id;
-            }
-            return id;
-          }
-
-          // SDL_PushEvent, and a line in the log (at most one every few seconds) if it did not go in.
-          void PushChecked(SDL_Event* e) {
-            static int failures = 0;
-            static CFTimeInterval lastLog = 0;
-            if (!SDL_PushEvent(e)) {
-              failures++;
-              const CFTimeInterval now = CACurrentMediaTime();
-              if (now - lastLog > 3) {
-                lastLog = now;
-                std::fprintf(stderr, "[touch] SDL_PushEvent failed (%d so far): %s\n", failures, SDL_GetError());
-              }
-            }
+            return w ? SDL_GetWindowID(w) : 0;
           }
 
           void ClampPointer() {
@@ -843,7 +825,7 @@ jobs:
             e.key.scancode = SDL_Scancode(scancode);
             e.key.key = SDL_GetKeyFromScancode(SDL_Scancode(scancode), SDL_KMOD_NONE, false);
             e.key.down = down;
-            PushChecked(&e);
+            SDL_PushEvent(&e);
           }
 
           void PushMouseButton(int button, bool down) {
@@ -857,7 +839,7 @@ jobs:
             e.button.clicks = 1;
             e.button.x = g_pointerX;
             e.button.y = g_pointerY;
-            PushChecked(&e);
+            SDL_PushEvent(&e);
           }
 
           void PushWheel(int dir) {
@@ -870,7 +852,7 @@ jobs:
             e.wheel.direction = SDL_MOUSEWHEEL_NORMAL;
             e.wheel.mouse_x = g_pointerX;
             e.wheel.mouse_y = g_pointerY;
-            PushChecked(&e);
+            SDL_PushEvent(&e);
           }
 
           void PushMouseMove(float dx, float dy) {
@@ -889,7 +871,7 @@ jobs:
             e.motion.yrel = dy;
             (void)ox;
             (void)oy;
-            PushChecked(&e);
+            SDL_PushEvent(&e);
           }
 
           void Raw(const Bind& b, bool down) {
@@ -964,8 +946,6 @@ jobs:
 
           @interface GtaivTouchView : UIView
           - (void)tick;
-          - (NSString*)debugState;
-          - (void)releaseAll;
           @end
 
           @implementation GtaivTouchView {
@@ -975,8 +955,6 @@ jobs:
               bool look = false;    // a swipe that moves the camera
               bool analog = false;  // on an on-screen stick (a button of the layout)
               CGPoint start{}, at{}, last{}, grab{};
-              __weak UITouch* ref = nil;  // (to tell a finger that went without a word)
-              CFTimeInterval began = 0;
             };
             std::unordered_map<void*, Track> _tracks;
             NSMutableArray<UIView*>* _buttons;
@@ -994,9 +972,6 @@ jobs:
             CGFloat _pendX, _pendY;  // mouse motion not sent yet (see tick)
             CFTimeInterval _lastTick;
             UIImpactFeedbackGenerator* _haptic;
-            CFTimeInterval _idleSince;   // since when no finger has been down (0: one is)
-            CFTimeInterval _nextSweep;
-            unsigned _repairs;           // how many times the checks below had to put something right
 
             // Editing
             BOOL _edit;
@@ -1155,8 +1130,6 @@ jobs:
             for (UITouch* touch in touches) {
               const CGPoint p = [touch locationInView:self];
               Track t;
-              t.ref = touch;
-              t.began = CACurrentMediaTime();
               t.start = t.at = t.last = p;
               t.button = HitTest([self curLayout], float(p.x), float(p.y), float(size.width), float(size.height), g_s.size);
               if (_edit) {
@@ -1301,81 +1274,28 @@ jobs:
           }
 
           - (void)end:(NSSet<UITouch*>*)touches {
-            for (UITouch* touch in touches) [self endKey:(__bridge void*)touch];
-          }
-
-          - (void)endKey:(void*)key {
-            auto it = _tracks.find(key);
-            if (it == _tracks.end()) return;
-            const Track t = it->second;
-            _tracks.erase(it);
-            if (_edit) {
-              if (t.button >= 0) [self save];
-              return;
-            }
-            if (t.analog) {
-              [self releaseAnalog:t.button];
-            } else if (t.button >= 0 && t.button < int([self curLayout].size()) && t.button < int(_buttons.count)) {
-              const Button& b = [self curLayout][t.button];
-              if (!b.latch) {
-                [self fire:b.bind down:false];
-                _buttons[t.button].alpha = g_s.opacity;
+            for (UITouch* touch in touches) {
+              auto it = _tracks.find((__bridge void*)touch);
+              if (it == _tracks.end()) continue;
+              const Track t = it->second;
+              _tracks.erase(it);
+              if (_edit) {
+                if (t.button >= 0) [self save];
+                continue;
               }
-            } else if (t.left) {
-              _ring.hidden = _knob.hidden = YES;
-              [self moveStickX:0 y:0];
-            }
-          }
-
-          // Every so often: a finger that went without a word (the system took it: a banner, an edge swipe,
-          // a pop-up) must not leave its button held, and a key that nothing holds must not stay down. If
-          // either was the case, the buttons would stop answering while the game ran on.
-          - (void)sweep:(CFTimeInterval)now {
-            if (now < _nextSweep) return;
-            _nextSweep = now + 0.1;
-            std::vector<void*> dead;
-            for (auto& [key, t] : _tracks) {
-              UITouch* u = t.ref;
-              if (!u || u.phase == UITouchPhaseEnded || u.phase == UITouchPhaseCancelled || now - t.began > 600) dead.push_back(key);
-            }
-            for (void* k : dead) {
-              _repairs++;
-              std::fprintf(stderr, "[touch] a finger ended without a touch-up: released its button\n");
-              [self endKey:k];
-            }
-            if (_edit) return;
-            if (_tracks.empty()) {
-              if (_idleSince == 0) _idleSince = now;
-            } else {
-              _idleSince = 0;
-            }
-            // No finger for a third of a second, and still something held that is not a latched button.
-            if (_idleSince != 0 && now - _idleSince > 0.35) {
-              bool stuck = false;
-              std::vector<Bind> latched;
-              const Layout& layout = [self curLayout];
-              for (size_t i = 0; i < layout.size() && i < _latched.size(); i++)
-                if (_latched[i]) latched.push_back(layout[i].bind);
-              for (const Bind& b : g_bus.Drain()) {
-                bool keep = false;
-                for (const Bind& l : latched) keep = keep || (l.kind == b.kind && l.code == b.code);
-                if (!keep) {
-                  Raw(b, false);
-                  stuck = true;
-                } else {
-                  g_bus.Down(b);  // (it stays down)
+              if (t.analog) {
+                [self releaseAnalog:t.button];
+              } else if (t.button >= 0) {
+                const Button& b = [self curLayout][t.button];
+                if (!b.latch) {
+                  [self fire:b.bind down:false];
+                  _buttons[t.button].alpha = g_s.opacity;
                 }
-              }
-              if (stuck) {
-                _repairs++;
-                _dirs = Dirs();
-                std::fprintf(stderr, "[touch] something was held with no finger down: released it\n");
+              } else if (t.left) {
+                _ring.hidden = _knob.hidden = YES;
+                [self moveStickX:0 y:0];
               }
             }
-          }
-
-          - (NSString*)debugState {
-            return [NSString stringWithFormat:@"touches %zu, held %zu, repairs %u", _tracks.size(), g_bus.Count(), _repairs];
           }
 
           - (void)touchesEnded:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)event { [self end:touches]; }
@@ -1391,7 +1311,6 @@ jobs:
             const CFTimeInterval now = CACurrentMediaTime();
             const CGFloat dt = _lastTick > 0 ? std::max<CGFloat>(now - _lastTick, 1.0 / 240) : 1.0 / 60;
             _lastTick = now;
-            [self sweep:now];
             if (_edit) return;
             CGFloat dx = 0, dy = 0;
             for (auto& [key, t] : _tracks) {
@@ -1720,9 +1639,6 @@ jobs:
           @property(strong) GtaivTouchView* view;
           @property(strong) UILabel* readout;
           @property CFTimeInterval readoutAt;
-          @property CFTimeInterval realSince;
-          @property CFTimeInterval focusNudge;
-          @property BOOL padHidden;
           - (void)frame:(CADisplayLink*)link;
           - (void)breadcrumb;
           @end
@@ -1739,11 +1655,9 @@ jobs:
             task_vm_info_data_t vm{};
             mach_msg_type_number_t n = TASK_VM_INFO_COUNT;
             const bool ok = task_info(mach_task_self(), TASK_VM_INFO, reinterpret_cast<task_info_t>(&vm), &n) == KERN_SUCCESS;
-            std::fprintf(stderr, "[state] fps %d, context %d, footprint %llu MB, %zu MB left, heat %ld%s, %s, kbd focus %s, window %u\n", GameFps(),
+            std::fprintf(stderr, "[state] fps %d, context %d, footprint %llu MB, %zu MB left, heat %ld%s\n", GameFps(),
                          g_context.load(), ok ? (unsigned long long)(vm.phys_footprint >> 20) : 0ULL, os_proc_available_memory() >> 20,
-                         long(NSProcessInfo.processInfo.thermalState), NSProcessInfo.processInfo.lowPowerModeEnabled ? ", low power" : "",
-                         self.view ? [self.view debugState].UTF8String : "no overlay", SDL_GetKeyboardFocus() ? "yes" : "NO",
-                         unsigned(GameWindowId()));
+                         long(NSProcessInfo.processInfo.thermalState), NSProcessInfo.processInfo.lowPowerModeEnabled ? ", low power" : "");
           }
 
           - (UIView*)topView {
@@ -1833,58 +1747,10 @@ jobs:
               self.view = [[GtaivTouchView alloc] initWithFrame:top.bounds];
               [top addSubview:self.view];
             }
-            const CFTimeInterval now = CACurrentMediaTime();
-            // The overlay holds its place: still in the game's view, as big as it, and above what SDL or
-            // anything else added since. (If it were not, the touches would reach the game's own view and
-            // the buttons would do nothing.)
-            if (top) {
-              if (self.view.superview != top) {
-                std::fprintf(stderr, "[touch] the overlay had left the game's view: put back\n");
-                [top addSubview:self.view];
-              }
-              if (!CGRectEqualToRect(self.view.frame, top.bounds)) self.view.frame = top.bounds;
-              NSArray<UIView*>* subs = top.subviews;
-              const NSUInteger at = [subs indexOfObject:self.view];
-              const NSUInteger above = (self.readout.superview == top) ? 1 : 0;
-              if (at != NSNotFound && at + 1 + above < subs.count) {
-                std::fprintf(stderr, "[touch] something was added above the overlay: moved it to the front\n");
-                [top bringSubviewToFront:self.view];
-              }
-            }
             // (The readout stays above the buttons, and visible with a real pad.)
             if (self.readout.superview == top) [top bringSubviewToFront:self.readout];
-            self.view.userInteractionEnabled = YES;
-            // A real pad hides the buttons, but only once it has stayed for two seconds: a pad that comes
-            // and goes in the list must not make the buttons vanish and the touches stop.
-            if (real) {
-              if (self.realSince == 0) self.realSince = now;
-            } else {
-              self.realSince = 0;
-            }
-            const BOOL hide = real && now - self.realSince > 2;
-            if (hide != self.padHidden) {
-              std::fprintf(stderr, "[touch] controller %s: touch buttons %s\n", hide ? "connected" : "gone", hide ? "hidden" : "shown");
-              self.padHidden = hide;
-              if (hide) [self.view releaseAll];
-            }
-            self.view.hidden = hide;
-            // The game has the keyboard and the mouse only if its window has the focus. If the system took
-            // the focus for a while (a banner, Control Center) and the game did not get it back, the game
-            // runs but reads no keys: say that the window has it. (The runtime ignores this when it already
-            // thinks so.)
-            if (UIApplication.sharedApplication.applicationState == UIApplicationStateActive && !SDL_GetKeyboardFocus() &&
-                now - self.focusNudge > 1) {
-              self.focusNudge = now;
-              if (const SDL_WindowID id = GameWindowId()) {
-                SDL_Event e;
-                SDL_zero(e);
-                e.type = SDL_EVENT_WINDOW_FOCUS_GAINED;
-                e.window.windowID = id;
-                PushChecked(&e);
-                std::fprintf(stderr, "[touch] the game window had no keyboard focus: told it that it has\n");
-              }
-            }
-            if (!hide) [self.view tick];
+            self.view.hidden = real;
+            if (!real) [self.view tick];
           }
 
           @end
@@ -2392,40 +2258,35 @@ jobs:
           (cd out/ipa && zip -qry LibertyProMax-unsigned.ipa Payload)
           ls -lh out/ipa/LibertyProMax-unsigned.ipa
 
-      - name: Protect the IPA (password-protected 7z)
-        id: protect
+      - name: Protect the IPA (password-protected 7z when IPA_PASS is set)
+        working-directory: lpm
         env:
           IPA_PASS: ${{ secrets.IPA_PASS }}
-          REPO_PRIVATE: ${{ github.event.repository.private }}
         run: |
-          cd lpm/out/ipa
           if [ -n "$IPA_PASS" ]; then
             echo "::add-mask::$IPA_PASS"
-            7zz a -t7z -mx=1 -mhe=on -p"$IPA_PASS" LibertyProMax-ipa.7z LibertyProMax-unsigned.ipa
-            rm -f LibertyProMax-unsigned.ipa
-            echo "file=lpm/out/ipa/LibertyProMax-ipa.7z" >> "$GITHUB_OUTPUT"
-            echo "The artifact is a password-protected 7z (password: your IPA_PASS secret)."
-          elif [ "$REPO_PRIVATE" = "false" ]; then
-            rm -f LibertyProMax-unsigned.ipa
-            echo "::error::This repo is PUBLIC and the secret IPA_PASS is not set. The .ipa holds code derived from your game and artifacts of a public repo are open to every GitHub user, so nothing is uploaded. Add IPA_PASS (Settings > Secrets and variables > Actions) and run again."
-            exit 1
+            rm -f out/ipa/LibertyProMax-ipa.7z
+            (cd out/ipa && 7zz a -t7z -mx=0 -mhe=on -p"$IPA_PASS" LibertyProMax-ipa.7z LibertyProMax-unsigned.ipa)
+            echo "ARTIFACT_PATH=lpm/out/ipa/LibertyProMax-ipa.7z" >> "$GITHUB_ENV"
           else
-            echo "file=lpm/out/ipa/LibertyProMax-unsigned.ipa" >> "$GITHUB_OUTPUT"
+            echo "ARTIFACT_PATH=lpm/out/ipa/LibertyProMax-unsigned.ipa" >> "$GITHUB_ENV"
           fi
 
       - name: Upload IPA
         uses: actions/upload-artifact@v4
         with:
           name: LibertyProMax-ipa
-          path: ${{ steps.protect.outputs.file }}
-          retention-days: 3
+          path: ${{ env.ARTIFACT_PATH }}
+          retention-days: 7
           if-no-files-found: error
 
-      - name: Remove GTAIV.7z from the repo (after a good build)
-        if: ${{ success() && hashFiles('GTAIV.7z') != '' }}
+      - name: Remove GTAIV.7z from the repo (public repo, good build only)
+        if: ${{ success() && github.event.repository.private == false }}
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git rm -q GTAIV.7z
-          git commit -q -m "Remove GTAIV.7z after build"
-          git push
+          if git ls-files --error-unmatch GTAIV.7z >/dev/null 2>&1; then
+            git rm -q GTAIV.7z
+            git commit -q -m "Remove GTAIV.7z after a good build"
+            git push origin HEAD:"${GITHUB_REF_NAME}"
+          fi
