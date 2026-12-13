@@ -72,7 +72,7 @@ jobs:
             echo "::error::This repo is PUBLIC and GTAIV.7z is in it, but the secret GTAIV_PASS is not set: the file would be open to everyone. Remove GTAIV.7z from the repo, protect it with a password (7-Zip, AES-256, Encrypt file names), upload it again and set GTAIV_PASS."
             exit 1
           fi
-          head -c 6 GTAIV.7z | od -An -tx1 | grep -q '37 7a bc af 27 1c' || { echo "GTAIV.7z is not a 7z file"; exit 1; }
+          python3 -I -c 'import sys; sys.exit(0 if open("GTAIV.7z","rb").read(6)==b"7z\xbc\xaf\x27\x1c" else 1)' || { echo "GTAIV.7z is not a 7z file"; exit 1; }
           # -p only when the GTAIV_PASS secret is set (works with or without a password)
           7zz x -y ${GTAIV_PASS:+-p"$GTAIV_PASS"} -o"$RUNNER_TEMP/game" GTAIV.7z
           exe=$(find "$RUNNER_TEMP/game" -name GTAIV.exe | head -1)
