@@ -1,14 +1,12 @@
 # .github/workflows/build-ipa.yml
 # Builds an UNSIGNED Liberty Pro Max .ipa (iPhone/iPad, arm64) for LiveContainer.
 #
-# Where GTAIV.7z (your GTAIV.exe 1.0.8.0, 7-Zip) comes from, first that applies:
-#   a) GTAIV.7z in the root of this repo (removed again after a good build), else b) the run's "gtaiv_url" box, c) the secret GTAIV_URL.
-#   The URL can be a Gofile link (https://gofile.io/d/XXXX) or a direct link to the file.
-#   If the 7z has a password: secret GTAIV_PASS.
+# GTAIV.7z (your GTAIV.exe 1.0.8.0, 7-Zip) must be in the root of this repo; it is removed again
+#   after a good build. If it has a password: secret GTAIV_PASS.
 # PUBLIC repo: the run's logs and artifacts are visible to everyone who is logged in to GitHub, and
 #   the .ipa holds code derived from your game. So the build then REFUSES to upload unless the
 #   secret IPA_PASS is set; the artifact is then a password-protected 7z. Protect GTAIV.7z with a
-#   password too (secret GTAIV_PASS) and keep GTAIV_URL a secret, not typed into the run's box.
+#   password too (secret GTAIV_PASS) .
 # Run: Actions tab > "Build Liberty Pro Max IPA" > Run workflow (not Re-run).
 name: Build Liberty Pro Max IPA
 
@@ -18,9 +16,6 @@ on:
       ref:
         description: "Upstream commit of Awis13/liberty-pro-max (default: the one the input bridge was checked against)"
         default: ea436ae404d9a4ea5cee10af29c562ba33b5a751
-      gtaiv_url:
-        description: "Optional: link to GTAIV.7z (Gofile or direct). Empty: the secret GTAIV_URL, else GTAIV.7z in this repo. (A link typed here is visible in a public repo: prefer the secret.)"
-        default: ""
       input_bridge:
         description: "Editable on-screen controls (input bridge / Xbox 360 classic), touch settings, readout and crash log; untick for the stock controls"
         type: boolean
@@ -61,97 +56,29 @@ jobs:
           xcode-select -p; xcodebuild -version
           brew install cmake ninja sdl3 ffmpeg llvm@22 glslang spirv-cross sevenzip
 
-      - name: Get and unpack your GTAIV.exe
+      - name: Unpack your GTAIV.exe
         env:
           GTAIV_PASS: ${{ secrets.GTAIV_PASS }}
-          GTAIV_URL_SECRET: ${{ secrets.GTAIV_URL }}
-          GTAIV_URL_INPUT: ${{ inputs.gtaiv_url }}
           REPO_PRIVATE: ${{ github.event.repository.private }}
         run: |
           mkdir -p "$RUNNER_TEMP/game"
-          url="${GTAIV_URL_INPUT:-$GTAIV_URL_SECRET}"
           if [ -n "$GTAIV_PASS" ]; then echo "::add-mask::$GTAIV_PASS"; fi
-          # GTAIV.7z in the repo root wins; a link is used only when there is no such file
-          if [ ! -f GTAIV.7z ] && [ -n "$url" ]; then
-            echo "::add-mask::$url"
-            id="${url##*/}"; id="${id%%[?#]*}"
-            echo "::add-mask::$id"
-            case "$url" in
-              *gofile.io/d/*)
-                python3 -I - "$id" "$RUNNER_TEMP/GTAIV.7z" <<'PY'
-          import json, re, sys, urllib.request, urllib.error, shutil
-          cid, out = sys.argv[1], sys.argv[2]
-          UA = {"User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/124 Safari/537.36"}
-          def call(url, method="GET", headers=None, data=None):
-              h = dict(UA); h.update(headers or {})
-              req = urllib.request.Request(url, data=data, headers=h, method=method)
-              with urllib.request.urlopen(req, timeout=60) as r:
-                  return r.read()
-          # a guest account: its token is how Gofile lets a download through
-          acc = json.loads(call("https://api.gofile.io/accounts", "POST", {"Content-Type": "application/json"}, b"{}"))
-          token = acc["data"]["token"]
-          print("guest account:", acc.get("status"))
-          # Gofile's page sends a "website token"; it has changed over time, so try what the page itself
-          # carries first, then the older fixed one.
-          tokens = []
-          try:
-              js = call("https://gofile.io/dist/js/global.js").decode("utf-8", "replace")
-              tokens += re.findall(r'wt\s*[:=]\s*"([A-Za-z0-9]{6,})"', js)
-          except Exception as e:
-              print("global.js:", e)
-          tokens.append("4fd6sg89d7s6")
-          info = None
-          for wt in tokens + [None]:
-              try:
-                  q = "https://api.gofile.io/contents/%s?cache=true" % cid
-                  hd = {"Authorization": "Bearer " + token}
-                  if wt:
-                      q += "&wt=" + wt
-                      hd["X-Website-Token"] = wt
-                  info = json.loads(call(q, headers=hd))
-                  if info.get("status") == "ok":
-                      break
-                  print("contents:", info.get("status"))
-              except urllib.error.HTTPError as e:
-                  print("contents: HTTP", e.code)
-          if not info or info.get("status") != "ok":
-              sys.exit("Gofile did not give the file list (the link is wrong, private, or Gofile changed its API).")
-          data = info["data"]
-          files = [c for c in data.get("children", {}).values() if c.get("type") == "file"] if data.get("type") == "folder" else [data]
-          pick = [f for f in files if f["name"].lower().endswith(".7z")] or files
-          if not pick:
-              sys.exit("The Gofile folder has no files.")
-          f = pick[0]
-          print("file:", f["name"], f.get("size"), "bytes")
-          req = urllib.request.Request(f["link"], headers=dict(UA, Cookie="accountToken=" + token, Authorization="Bearer " + token))
-          with urllib.request.urlopen(req, timeout=600) as r, open(out, "wb") as o:
-              shutil.copyfileobj(r, o)
-          PY
-                ;;
-              *)
-                curl -fL --retry 3 -o "$RUNNER_TEMP/GTAIV.7z" "$url"
-                ;;
-            esac
-            src="$RUNNER_TEMP/GTAIV.7z"
-          elif [ -f GTAIV.7z ]; then
-            src=GTAIV.7z
-          else
-            echo "No GTAIV.7z: set the secret GTAIV_URL (or the run's gtaiv_url), or put GTAIV.7z in the repo root. Files here:"; ls -la
+          if [ ! -f GTAIV.7z ]; then
+            echo "GTAIV.7z is not at the root of this repo. Files here:"; ls -la
             exit 1
           fi
-          ls -l "$src"
-          if [ "$src" = GTAIV.7z ] && [ "$REPO_PRIVATE" = "false" ] && [ -z "$GTAIV_PASS" ]; then
+          ls -l GTAIV.7z
+          if [ "$REPO_PRIVATE" = "false" ] && [ -z "$GTAIV_PASS" ]; then
             echo "::error::This repo is PUBLIC and GTAIV.7z is in it, but the secret GTAIV_PASS is not set: the file would be open to everyone. Remove GTAIV.7z from the repo, protect it with a password (7-Zip, AES-256, Encrypt file names), upload it again and set GTAIV_PASS."
             exit 1
           fi
-          head -c 6 "$src" | od -An -tx1 | grep -q '37 7a bc af 27 1c' || { echo "that file is not a 7z (a Gofile or login page instead of the file?)"; exit 1; }
+          head -c 6 GTAIV.7z | od -An -tx1 | grep -q '37 7a bc af 27 1c' || { echo "GTAIV.7z is not a 7z file"; exit 1; }
           # -p only when the GTAIV_PASS secret is set (works with or without a password)
-          7zz x -y ${GTAIV_PASS:+-p"$GTAIV_PASS"} -o"$RUNNER_TEMP/game" "$src"
+          7zz x -y ${GTAIV_PASS:+-p"$GTAIV_PASS"} -o"$RUNNER_TEMP/game" GTAIV.7z
           exe=$(find "$RUNNER_TEMP/game" -name GTAIV.exe | head -1)
           [ -n "$exe" ] || { echo "no GTAIV.exe inside GTAIV.7z"; exit 1; }
           echo "GTAIV_GAME_DIR=$(dirname "$exe")" >> "$GITHUB_ENV"
           shasum -a 256 "$exe"   # must be 3d90e7c5...fbfd0f
-          [ -f "$RUNNER_TEMP/GTAIV.7z" ] && rm -f "$RUNNER_TEMP/GTAIV.7z" || true
 
       - name: x86recomp (pinned by upstream)
         working-directory: lpm
