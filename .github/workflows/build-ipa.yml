@@ -1,23 +1,25 @@
 # .github/workflows/build-ipa.yml
 # Builds an UNSIGNED Liberty Pro Max .ipa (iPhone/iPad, arm64) for LiveContainer.
 #
-# Works in a PRIVATE or a PUBLIC repo (public repos get free Actions minutes; private ones are capped).
+# Two modes, picked automatically from the repo's visibility:
 #
-# One-time setup:
-#   1. Put GTAIV.7z (your GTAIV.exe 1.0.8.0, 7-Zip, AES-256 password, "Encrypt file names" on)
-#      in the root of this repo.
-#   2. Settings > Secrets and variables > Actions > New repository secret:
-#        GTAIV_PASS = the password of GTAIV.7z   (required in a PUBLIC repo)
-#        IPA_PASS   = a password for the finished .ipa   (required in a PUBLIC repo)
-#      In a private repo both are optional (no IPA_PASS: the artifact is the plain .ipa).
-#   3. Actions tab > "Build Liberty Pro Max IPA" > Run workflow (not Re-run).
-#   4. Download the artifact "LibertyProMax-ipa" when it finishes. With IPA_PASS it holds
-#      LibertyProMax-ipa.7z: unpack it with the same password to get the .ipa.
+# PRIVATE repo (simplest). The repo holds your GTAIV.7z and the artifact is the plain .ipa.
+#   1. Put GTAIV.7z (your GTAIV.exe 1.0.8.0, 7-Zip, AES-256 password, header encryption on)
+#      in the root of the repo.
+#   2. Only if you set a password: Settings > Secrets and variables > Actions >
+#      New repository secret: GTAIV_PASS = that password. No password: skip this.
+#   3. Actions tab > "Build Liberty Pro Max IPA" > Run workflow.
+#   4. Download the artifact "LibertyProMax-ipa" when it finishes.
 #
-# PUBLIC repo: the run's logs and artifacts are visible to everyone who is logged in to GitHub, and
-#   the .ipa holds code derived from your game. So in a public repo the build refuses to start
-#   unless GTAIV_PASS and IPA_PASS are both set, and GTAIV.7z is deleted from the repo after a good
-#   build. (Deleting it does not erase git history: the password is what protects the file.)
+# PUBLIC repo. Anyone can read the repo and download its artifacts, so both the game
+# archive and the finished IPA must be encrypted.
+#   1. Put GTAIV.7z in the root with a strong password and "Encrypt file names" on.
+#   2. Set BOTH secrets: GTAIV_PASS (the archive's password) and IPA_PASS (the password the
+#      finished IPA is wrapped with). If either is missing the run stops in the first step.
+#   3. Actions tab > "Build Liberty Pro Max IPA" > Run workflow.
+#   4. Download the artifact, unpack LibertyProMax-ipa.7z with IPA_PASS, use the .ipa.
+#   5. After a successful build the last step deletes GTAIV.7z from the branch. This does
+#      NOT remove it from the git history: see the warning that step prints.
 name: Build Liberty Pro Max IPA
 
 on:
@@ -27,31 +29,39 @@ on:
         description: "Upstream commit of Awis13/liberty-pro-max (default: the one the input bridge was checked against)"
         default: ea436ae404d9a4ea5cee10af29c562ba33b5a751
       input_bridge:
-        description: "Editable on-screen controls (input bridge / Xbox 360 classic), touch settings, readout and crash log; untick for the stock controls"
+        description: "Editable on-screen buttons (gamepad, keyboard, mouse) and touch settings; untick for the stock controls"
         type: boolean
         default: true
+
+permissions:
+  contents: write   # only used to delete GTAIV.7z after a build in a public repo
 
 jobs:
   build:
     runs-on: macos-15          # Apple silicon
     timeout-minutes: 240
-    permissions:
-      contents: write          # to remove GTAIV.7z from a public repo after a good build
     env:
       BUNDLE_ID: io.github.libertypromax
     steps:
-      - name: Safety check (public repo needs both passwords)
+      - name: Preflight (a public repo needs both passwords)
         env:
-          REPO_PRIVATE: ${{ github.event.repository.private }}
+          GH_TOKEN: ${{ github.token }}
           GTAIV_PASS: ${{ secrets.GTAIV_PASS }}
           IPA_PASS: ${{ secrets.IPA_PASS }}
         run: |
-          if [ "$REPO_PRIVATE" = "false" ]; then
-            [ -n "$GTAIV_PASS" ] || { echo "::error::This repo is PUBLIC: set the secret GTAIV_PASS (the password of GTAIV.7z) before running."; exit 1; }
-            [ -n "$IPA_PASS" ] || { echo "::error::This repo is PUBLIC: set the secret IPA_PASS (a password for the finished .ipa) before running; the artifact would be open to everyone otherwise."; exit 1; }
+          priv=$(gh api "repos/$GITHUB_REPOSITORY" --jq .private 2>/dev/null || echo "${{ github.event.repository.private }}")
+          echo "REPO_PRIVATE=$priv" >> "$GITHUB_ENV"
+          echo "repo private: $priv"
+          # anything other than a confirmed "true" is treated as public (fails safe)
+          if [ "$priv" != "true" ]; then
+            missing=""
+            [ -n "$GTAIV_PASS" ] || missing="$missing GTAIV_PASS"
+            [ -n "$IPA_PASS" ] || missing="$missing IPA_PASS"
+            if [ -n "$missing" ]; then
+              echo "::error::This repo is public. Set the missing secret(s):$missing (Settings > Secrets and variables > Actions) and run again."
+              exit 1
+            fi
             echo "public repo: GTAIV_PASS and IPA_PASS are set"
-          else
-            echo "private repo"
           fi
 
       - name: Checkout this repo (holds GTAIV.7z)
@@ -84,20 +94,25 @@ jobs:
         env:
           GTAIV_PASS: ${{ secrets.GTAIV_PASS }}
         run: |
+          # keep the password out of the log (secrets are masked already; this also covers derived text)
+          [ -z "$GTAIV_PASS" ] || echo "::add-mask::$GTAIV_PASS"
           mkdir -p "$RUNNER_TEMP/game"
-          if [ -n "$GTAIV_PASS" ]; then echo "::add-mask::$GTAIV_PASS"; fi
           if [ ! -f GTAIV.7z ]; then
             echo "GTAIV.7z is not at the root of this repo. Files here:"; ls -la
             exit 1
           fi
           ls -l GTAIV.7z
-          python3 -I -c 'import sys; sys.exit(0 if open("GTAIV.7z","rb").read(6)==b"7z\xbc\xaf\x27\x1c" else 1)' || { echo "GTAIV.7z is not a 7z file"; exit 1; }
+          # a 7z file starts with the bytes 37 7A BC AF 27 1C
+          [ "$(head -c 6 GTAIV.7z | xxd -p)" = "377abcaf271c" ] || { echo "GTAIV.7z is not a 7z archive"; exit 1; }
           # -p only when the GTAIV_PASS secret is set (works with or without a password)
           7zz x -y ${GTAIV_PASS:+-p"$GTAIV_PASS"} -o"$RUNNER_TEMP/game" GTAIV.7z
           exe=$(find "$RUNNER_TEMP/game" -name GTAIV.exe | head -1)
           [ -n "$exe" ] || { echo "no GTAIV.exe inside GTAIV.7z"; exit 1; }
           echo "GTAIV_GAME_DIR=$(dirname "$exe")" >> "$GITHUB_ENV"
-          shasum -a 256 "$exe"   # must be 3d90e7c5...fbfd0f
+          sum=$(shasum -a 256 "$exe" | cut -d' ' -f1)
+          echo "$sum  GTAIV.exe"
+          want=3d90e7c516fa450ca002e5031e62c0f66b404590f33e6cc9793b0da4fffbfd0f
+          [ "$sum" = "$want" ] || { echo "GTAIV.exe is not version 1.0.8.0 (expected $want)"; exit 1; }
 
       - name: x86recomp (pinned by upstream)
         working-directory: lpm
@@ -116,16 +131,17 @@ jobs:
           sed -i '' 's/sc\.reactiveMaskTextureUsage/sc.reactiveTextureUsage/' "$f"
           ! grep -n 'reactiveMaskTextureUsage' "$f"
 
-      - name: Touch controls (input bridge, Xbox 360 classic), readout and crash log
+      - name: Input bridge touch controls (editable buttons, keyboard and mouse, readout)
         if: ${{ inputs.input_bridge }}
         working-directory: lpm
         run: |
-          # Replaces src/touch_ios.mm with the editable on-screen controls: the input bridge (the game
-          # sees a keyboard and mouse only; the default) or classic (an Xbox 360 gamepad only), each
-          # edited in game with the gear at the top. Adds a "Touch controls" section and a "Crash logs"
-          # section to the launcher, and keeps the game's messages in Documents/Logs (crash_log.h).
-          # Refuses to run if upstream changed the two files it replaces or edits: use the default
-          # "ref" (the commit this was written against), or untick "input_bridge".
+          # Replaces src/touch_ios.mm with an editable "input bridge" layout (the default):
+          # on-screen buttons bound to gamepad buttons, keyboard keys or mouse buttons, edited in
+          # game with the gear at the top. By default the game is shown only a keyboard and mouse
+          # (no virtual controller); the launcher can show it a gamepad instead. Adds a "Touch controls" section to the launcher
+          # (opacity, size, haptics, FPS counter, heat and battery readout, ...).
+          # Refuses to run if upstream changed the two files it replaces or edits: use the
+          # default "ref" (the commit this was written against), or untick "input_bridge".
           echo "43980d6a5aaa3ea91872c4d6b621e5d361bf544c9cef2fe9b9f1599bc8c284a0  src/touch_ios.mm" | shasum -a 256 -c -
           echo "8065fe918dfae0c2c4954111dc83d14f47e1b5ef02ef5a5986423a75932dcd6e  src/launcher_ios.mm" | shasum -a 256 -c -
           cat > src/touch_model.h <<'IB_FILE_END'
@@ -152,9 +168,7 @@ jobs:
           enum Kind { kNone, kPad, kKey, kMouse };
 
           constexpr int kLeftTrigger = -1, kRightTrigger = -2;  // pad codes beside SDL's buttons
-          constexpr int kLeftStickAxis = -3, kRightStickAxis = -4;  // pad: an analog stick (drawn as one)
           constexpr int kWheelUp = 100, kWheelDown = 101;       // mouse codes beside SDL_BUTTON_*
-          constexpr int kLookStick = 102;                       // mouse: an analog stick that moves the mouse
 
           struct Bind {
             int kind = kNone;
@@ -175,26 +189,15 @@ jobs:
             bool latch = false;  // a tap holds it until the next tap
             bool main = false;   // drawn in the accent colour
             int shape = kCircle;
-            unsigned color = 0;  // 0xRRGGBB; 0: the usual colour
           };
           using Layout = std::vector<Button>;
           struct Layouts {
             Layout ctx[kContextCount];
           };
 
-          // A button bound to one of these is an analog stick: a ring with a thumb in it.
-          enum Analog { kNoAnalog, kAnalogLeft, kAnalogRight, kAnalogLook };
-          inline int AnalogOf(const Bind& b) {
-            if (b.kind == kPad && b.code == kLeftStickAxis) return kAnalogLeft;
-            if (b.kind == kPad && b.code == kRightStickAxis) return kAnalogRight;
-            if (b.kind == kMouse && b.code == kLookStick) return kAnalogLook;
-            return kNoAnalog;
-          }
-
           constexpr float kMinR = 40, kMaxR = 220;
 
-          inline Button Def(const char* label, float x, float y, float r, int kind, int code, bool main, int shape = kCircle,
-                             unsigned color = 0) {
+          inline Button Def(const char* label, float x, float y, float r, int kind, int code, bool main) {
             Button b;
             b.label = label;
             b.x = x / 2732.f;        // the original table's 2732 x 2048 screen, y up
@@ -202,12 +205,11 @@ jobs:
             b.r = r;
             b.bind = {kind, code};
             b.main = main;
-            b.shape = shape;
-            b.color = color;
             return b;
           }
 
-          // The keyboard and mouse layouts: PC GTA IV's usual keys, all editable.
+          // The gamepad layouts (km false), or the same buttons bound to the keyboard and mouse
+          // (km true; PC GTA IV's usual keys, all editable).
           constexpr int Kc(char c) { return SDL_SCANCODE_A + (c - 'A'); }
 
           inline Layouts KeyboardMouseLayouts() {
@@ -231,62 +233,32 @@ jobs:
             return l;
           }
 
-          // The Xbox 360 controller, on screen: the sticks, the d-pad, the bumpers and triggers, A B X Y in
-          // the controller's colours (the same in each of the three layouts).
-          inline Layouts ClassicLayouts() {
-            constexpr int P = kPad, W = kWide, S = kSquare;
-            const std::vector<Button> one = {
-                Def("LT", 400, 1900, 100, P, kLeftTrigger, false, W),
-                Def("LB", 400, 1730, 90, P, SDL_GAMEPAD_BUTTON_LEFT_SHOULDER, false, W),
-                Def("RT", 2330, 1900, 100, P, kRightTrigger, false, W),
-                Def("RB", 2330, 1730, 90, P, SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER, false, W),
-                Def("L", 480, 1050, 190, P, kLeftStickAxis, false),
-                Def("R", 1850, 520, 190, P, kRightStickAxis, false),
-                Def("\xE2\x96\xB2", 900, 665, 75, P, SDL_GAMEPAD_BUTTON_DPAD_UP, false, S),
-                Def("\xE2\x96\xBC", 900, 275, 75, P, SDL_GAMEPAD_BUTTON_DPAD_DOWN, false, S),
-                Def("\xE2\x97\x80", 705, 470, 75, P, SDL_GAMEPAD_BUTTON_DPAD_LEFT, false, S),
-                Def("\xE2\x96\xB6", 1095, 470, 75, P, SDL_GAMEPAD_BUTTON_DPAD_RIGHT, false, S),
-                Def("Y", 2330, 1260, 100, P, SDL_GAMEPAD_BUTTON_NORTH, false, kCircle, 0xF5B800),
-                Def("A", 2330, 740, 100, P, SDL_GAMEPAD_BUTTON_SOUTH, false, kCircle, 0x3CB043),
-                Def("X", 2070, 1000, 100, P, SDL_GAMEPAD_BUTTON_WEST, false, kCircle, 0x1F6FD1),
-                Def("B", 2590, 1000, 100, P, SDL_GAMEPAD_BUTTON_EAST, false, kCircle, 0xD7262A),
-                Def("Back", 1180, 1760, 62, P, SDL_GAMEPAD_BUTTON_BACK, false),
-                Def("Start", 1550, 1760, 62, P, SDL_GAMEPAD_BUTTON_START, false)};
+          inline Layouts DefaultLayouts(bool km = false) {
+            if (km) return KeyboardMouseLayouts();
+            constexpr int P = kPad;
+            constexpr int A = SDL_GAMEPAD_BUTTON_SOUTH, B = SDL_GAMEPAD_BUTTON_EAST, X = SDL_GAMEPAD_BUTTON_WEST,
+                          Y = SDL_GAMEPAD_BUTTON_NORTH, LS = SDL_GAMEPAD_BUTTON_LEFT_STICK,
+                          RS = SDL_GAMEPAD_BUTTON_RIGHT_STICK, LB = SDL_GAMEPAD_BUTTON_LEFT_SHOULDER,
+                          RB = SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER, UP = SDL_GAMEPAD_BUTTON_DPAD_UP,
+                          RIGHT = SDL_GAMEPAD_BUTTON_DPAD_RIGHT, START = SDL_GAMEPAD_BUTTON_START,
+                          BACK = SDL_GAMEPAD_BUTTON_BACK;
             Layouts l;
-            for (Layout& c : l.ctx) c = one;
+            l.ctx[kOnFoot] = {Def("Fire", 2430, 520, 135, P, kRightTrigger, true), Def("Aim", 2150, 330, 115, P, kLeftTrigger, true),
+                              Def("Run", 2470, 240, 115, P, A, false),             Def("Jump", 2130, 640, 95, P, X, false),
+                              Def("Enter", 2360, 800, 95, P, Y, false),            Def("Cover", 2600, 790, 85, P, RB, false),
+                              Def("Reload", 1890, 470, 85, P, B, false),           Def("Crouch", 1880, 240, 75, P, LS, false),
+                              Def("Weapon", 1640, 150, 70, P, RIGHT, false),       Def("Phone", 2600, 1720, 70, P, UP, false),
+                              Def("Menu", 2600, 1920, 60, P, START, false),        Def("Map", 130, 1920, 60, P, START, false)};
+            l.ctx[kInVehicle] = {Def("Gas", 2430, 400, 150, P, kRightTrigger, true), Def("Brake", 2110, 280, 130, P, kLeftTrigger, true),
+                                 Def("Hand brake", 2110, 610, 105, P, RB, false),    Def("Exit", 2470, 760, 95, P, Y, false),
+                                 Def("Horn", 1830, 400, 80, P, LS, false),           Def("Radio", 1620, 160, 75, P, RIGHT, false),
+                                 Def("Look back", 1830, 160, 75, P, RS, false),      Def("Camera", 2600, 1500, 70, P, BACK, false),
+                                 Def("Phone", 2600, 1720, 70, P, UP, false),         Def("Menu", 2600, 1920, 60, P, START, false),
+                                 Def("Map", 130, 1920, 60, P, START, false)};
+            l.ctx[kMenu] = {Def("Accept", 2430, 400, 135, P, A, true), Def("Back", 2110, 280, 115, P, B, false),
+                            Def("Prev", 1830, 160, 75, P, LB, false),  Def("Next", 2110, 560, 75, P, RB, false),
+                            Def("Menu", 2600, 1920, 60, P, START, false)};
             return l;
-          }
-
-          // km: the keyboard and mouse layouts (the input bridge); else the Xbox 360 one (classic).
-          inline Layouts DefaultLayouts(bool km = false) { return km ? KeyboardMouseLayouts() : ClassicLayouts(); }
-
-          // What a layout may hold. The input bridge shows the game a keyboard and a mouse and nothing
-          // else; classic shows it a gamepad and nothing else. Anything of the other kind (an old save)
-          // is dropped, and a stick is round.
-          inline void Sanitize(Layouts* l, bool pad) {
-            for (Layout& c : l->ctx) {
-              Layout kept;
-              for (const Button& b : c) {
-                const bool ok = pad ? b.bind.kind == kPad : (b.bind.kind == kKey || b.bind.kind == kMouse);
-                if (!ok) continue;
-                kept.push_back(b);
-                if (AnalogOf(b.bind)) kept.back().shape = kCircle;
-              }
-              c = kept;
-            }
-          }
-
-          // With the camera on an on-screen stick, each layout but the menu's has a look stick: put one in
-          // where there is none (the input bridge's moves the mouse, classic's is the right stick).
-          inline void EnsureLookStick(Layouts* l, bool pad) {
-            for (int i : {int(kOnFoot), int(kInVehicle)}) {
-              Layout& c = l->ctx[i];
-              bool has = false;
-              for (const Button& b : c) has = has || AnalogOf(b.bind) == (pad ? kAnalogRight : kAnalogLook);
-              if (has || c.size() >= 40) continue;
-              c.push_back(pad ? Def("R", 1850, 520, 190, kPad, kRightStickAxis, false)
-                              : Def("Look", 1540, 380, 150, kMouse, kLookStick, false));
-            }
           }
 
           // ---- Saving and loading -------------------------------------------------
@@ -330,7 +302,7 @@ jobs:
               o << "C" << c << "\n";
               for (const Button& b : l.ctx[c])
                 o << Escape(b.label) << "|" << b.x << "|" << b.y << "|" << b.r << "|" << b.bind.kind << "|" << b.bind.code
-                  << "|" << (b.latch ? 1 : 0) << "|" << (b.main ? 1 : 0) << "|" << b.shape << "|" << b.color << "\n";
+                  << "|" << (b.latch ? 1 : 0) << "|" << (b.main ? 1 : 0) << "|" << b.shape << "\n";
             }
             return o.str();
           }
@@ -375,19 +347,16 @@ jobs:
               }
               if (ctx < 0) return false;
               const std::vector<std::string> f = Split(s, '|');
-              if (f.size() < 8 || f.size() > 10) return false;  // (8: saved before shapes, 9: before colours)
+              if (f.size() != 8 && f.size() != 9) return false;  // (8: saved before shapes)
               Button b;
               double x, y, r, kind, code, latch, main;
               if (!Unescape(f[0], &b.label) || !ToNum(f[1], &x) || !ToNum(f[2], &y) || !ToNum(f[3], &r) || !ToNum(f[4], &kind) ||
                   !ToNum(f[5], &code) || !ToNum(f[6], &latch) || !ToNum(f[7], &main))
                 return false;
               double shape = 0;
-              if (f.size() >= 9 && (!ToNum(f[8], &shape) || shape < 0 || shape >= kShapeCount)) return false;
+              if (f.size() == 9 && (!ToNum(f[8], &shape) || shape < 0 || shape >= kShapeCount)) return false;
               b.shape = int(shape);
-              double color = 0;
-              if (f.size() == 10 && (!ToNum(f[9], &color) || color < 0 || color > 16777215)) return false;
-              b.color = unsigned(color);
-              if (kind < kNone || kind > kMouse || code < -4 || code > 500) return false;
+              if (kind < kNone || kind > kMouse || code < -2 || code > 500) return false;
               if (b.label.size() > 40 || l.ctx[ctx].size() >= 40) return false;
               b.x = float(std::clamp(x, 0.0, 1.0));
               b.y = float(std::clamp(y, 0.0, 1.0));
@@ -416,7 +385,6 @@ jobs:
                 {"X (west)", SDL_GAMEPAD_BUTTON_WEST},          {"Y (north)", SDL_GAMEPAD_BUTTON_NORTH},
                 {"Left bumper", SDL_GAMEPAD_BUTTON_LEFT_SHOULDER}, {"Right bumper", SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER},
                 {"Left trigger", kLeftTrigger},                 {"Right trigger", kRightTrigger},
-                {"Left analog stick", kLeftStickAxis},          {"Right analog stick", kRightStickAxis},
                 {"Left stick click", SDL_GAMEPAD_BUTTON_LEFT_STICK}, {"Right stick click", SDL_GAMEPAD_BUTTON_RIGHT_STICK},
                 {"D-pad up", SDL_GAMEPAD_BUTTON_DPAD_UP},       {"D-pad down", SDL_GAMEPAD_BUTTON_DPAD_DOWN},
                 {"D-pad left", SDL_GAMEPAD_BUTTON_DPAD_LEFT},   {"D-pad right", SDL_GAMEPAD_BUTTON_DPAD_RIGHT},
@@ -464,7 +432,7 @@ jobs:
           inline const std::vector<Choice>& MouseChoices() {
             static const std::vector<Choice> v = {{"Left click", SDL_BUTTON_LEFT},   {"Right click", SDL_BUTTON_RIGHT},
                                                   {"Middle click", SDL_BUTTON_MIDDLE}, {"Wheel up", kWheelUp},
-                                                  {"Wheel down", kWheelDown}, {"Look stick (analog)", kLookStick}};
+                                                  {"Wheel down", kWheelDown}};
             return v;
           }
 
@@ -485,15 +453,11 @@ jobs:
             const struct {
               const char *from, *to;
             } shorten[] = {{"Left trigger", "LT"}, {"Right trigger", "RT"}, {"Left bumper", "LB"}, {"Right bumper", "RB"},
-                           {"Left stick click", "LS"}, {"Right stick click", "RS"}, {"Left analog stick", "L"},
-                           {"Right analog stick", "R"}, {"Look stick", "Look"}, {"D-pad ", "D-"},
+                           {"Left stick click", "LS"}, {"Right stick click", "RS"}, {"D-pad ", "D-"},
                            {"Left Shift", "Shift"}, {"Left Ctrl", "Ctrl"}, {"Left Alt", "Alt"}, {"Left click", "LMB"},
                            {"Right click", "RMB"}, {"Middle click", "MMB"}, {"Backspace", "Bksp"}, {"Escape", "Esc"}};
             for (const auto& s : shorten)
-              if (n.rfind(s.from, 0) == 0) {
-                n = std::string(s.to) + n.substr(std::string(s.from).size());
-                break;
-              }
+              if (n.rfind(s.from, 0) == 0) return std::string(s.to) + n.substr(std::string(s.from).size());
             const size_t p = n.find(" (");
             if (p != std::string::npos) n = n.substr(0, p);
             return n;
@@ -589,10 +553,10 @@ jobs:
 
           #import <UIKit/UIKit.h>
 
-          NSString* const kTouchLayoutModeKey = @"TouchLayoutMode";    // 0 input bridge (keyboard and mouse only), 1 classic (an Xbox 360 gamepad only)
-          NSString* const kTouchCameraKey = @"TouchCamera";            // 0 swipe to look, 1 an on-screen stick
+          NSString* const kTouchLayoutModeKey = @"TouchLayoutMode";    // 0 input bridge (editable), 1 classic
+          NSString* const kTouchDeviceKey = @"TouchDevice";            // what the game sees: 0 keyboard and mouse only, 1 a gamepad
           NSString* const kTouchOpacityKey = @"TouchOpacity";          // 20, 40, 60, 80 %
-          NSString* const kTouchSizeKey = @"TouchButtonSize";                // 0.5, 0.65, 0.85, 1.1 times
+          NSString* const kTouchSizeKey = @"TouchSize";                // 0.5, 0.65, 0.85, 1.1 times
           NSString* const kTouchStickSizeKey = @"TouchStickSize";      // 50, 65, 80 points
           NSString* const kTouchLookSpeedKey = @"TouchLookSpeed";      // slow .. fastest
           NSString* const kTouchHapticsKey = @"TouchHaptics";
@@ -601,11 +565,11 @@ jobs:
           NSString* const kReadoutStatusKey = @"ReadoutStatus";        // heat, battery, low power
           NSString* const kReadoutCornerKey = @"ReadoutCorner";        // TL, TR, BL, BR
           NSString* const kReadoutSizeKey = @"ReadoutSize";            // S, M, L
-          NSString* const kTouchLayoutDataKey = @"TouchLayoutXbox";    // the edited classic (Xbox 360) layouts (text)
+          NSString* const kTouchLayoutDataKey = @"TouchLayoutData";    // the edited gamepad layouts (text)
           NSString* const kTouchLayoutDataKmKey = @"TouchLayoutDataKM";  // the edited keyboard and mouse layouts
 
           static const float kTouchOpacities[] = {0.2f, 0.4f, 0.6f, 0.8f};
-          static const float kTouchSizes[] = {0.65f, 0.85f, 1.1f};
+          static const float kTouchSizes[] = {0.5f, 0.65f, 0.85f, 1.1f};
           static const float kTouchStickSizes[] = {50, 65, 80};
           // Points a second of finger travel for the camera at full: the lower, the faster.
           static const float kTouchLookSpeeds[] = {1100, 840, 620, 460};
@@ -615,8 +579,8 @@ jobs:
             // (A phone's screen is smaller: its buttons start a step smaller.)
             const bool phone = UIDevice.currentDevice.userInterfaceIdiom == UIUserInterfaceIdiomPhone;
             [d registerDefaults:@{
-              kTouchLayoutModeKey : @0, kTouchCameraKey : @0, kTouchOpacityKey : @1,
-              kTouchSizeKey : phone ? @0 : @1, kTouchStickSizeKey : @1, kTouchLookSpeedKey : @1,
+              kTouchLayoutModeKey : @0, kTouchDeviceKey : @0, kTouchOpacityKey : @1,
+              kTouchSizeKey : phone ? @1 : @2, kTouchStickSizeKey : @1, kTouchLookSpeedKey : @1,
               kTouchHapticsKey : @1, kTouchEditButtonKey : @1, kReadoutFpsKey : @0, kReadoutStatusKey : @0,
               kReadoutCornerKey : @2, kReadoutSizeKey : @1
             }];
@@ -627,15 +591,15 @@ jobs:
           static inline NSArray* TouchGroups() {
             return @[
               @[ @"Controls", @[
-                @[ @"Layout", kTouchLayoutModeKey, @[ @"Input bridge", @"Classic" ] ],  // keyboard + mouse only / Xbox 360 gamepad only
-                @[ @"Camera controls", kTouchCameraKey, @[ @"Swipe look", @"Right analog stick" ] ],
+                @[ @"Layout", kTouchLayoutModeKey, @[ @"Input bridge", @"Classic" ] ],
+                @[ @"Game sees", kTouchDeviceKey, @[ @"Keyboard + mouse", @"Gamepad" ] ],
                 @[ @"Camera speed", kTouchLookSpeedKey, @[ @"Slow", @"Normal", @"Fast", @"Fastest" ] ],
                 @[ @"Haptics", kTouchHapticsKey, @[ @"Off", @"On" ] ],
                 @[ @"Gear button in game", kTouchEditButtonKey, @[ @"Hide", @"Show" ] ],
               ] ],
               @[ @"Buttons", @[
                 @[ @"Button opacity", kTouchOpacityKey, @[ @"20%", @"40%", @"60%", @"80%" ] ],
-                @[ @"Button size", kTouchSizeKey, @[ @"Small", @"Normal", @"Large" ] ],
+                @[ @"Button size", kTouchSizeKey, @[ @"Tiny", @"Small", @"Normal", @"Large" ] ],
                 @[ @"Move stick size", kTouchStickSizeKey, @[ @"Small", @"Normal", @"Large" ] ],
               ] ],
               @[ @"Readout", @[
@@ -648,21 +612,21 @@ jobs:
           }
           IB_FILE_END
           cat > src/touch_ios.mm <<'IB_FILE_END'
-          // Touch controls on the iPad and iPhone: an overlay on the game's view. Two layouts, and the
-          // game is shown one kind of input, never both:
-          //   Input bridge (the default): a keyboard and a mouse. Each button is a key or a mouse button,
-          //     sent as the SDL events a real keyboard and mouse make; the left half of the screen is a
-          //     stick that appears under the finger and sends WASD (the arrow keys in the menus); the camera
-          //     is the mouse, by swiping or by an on-screen look stick. No gamepad is shown to the game.
-          //   Classic: an Xbox 360 gamepad, drawn as one (sticks, d-pad, bumpers, triggers, A B X Y), by a
-          //     virtual SDL gamepad. No keyboard or mouse events are sent.
-          // Either is edited in game (the gear at the top: drag buttons, resize and reshape them, add them,
-          // bind each to what its layout offers). One layout on foot, one in a vehicle, one in the menus
-          // (bench.cpp says which). A real controller hides it all and takes the virtual one's place;
+          // Touch controls on the iPad and iPhone: an overlay on the game's view that
+          // drives a virtual gamepad, and, where a button is bound to a key or a mouse
+          // button, the keyboard and mouse the game reads through SDL (the same events a
+          // real keyboard or mouse makes). The default "input bridge" layout is
+          // editable in game (the gear at the top: drag buttons, resize them, add
+          // them, bind each to a gamepad button, a key or a mouse button); the
+          // "classic" layout is the fixed original. One layout on foot, one in a
+          // vehicle, one in the menus (bench.cpp says which). The left half of the
+          // screen is a stick that appears under the finger (or WASD), the right half
+          // moves the camera (the right stick or the mouse), the rest are buttons. A
+          // real controller hides it all and takes the virtual one's place;
           // GTAIV_TOUCH=0 turns it off.
           //
-          // Beside it, a small readout (frames a second, heat, battery) the launcher can switch on, and a
-          // line of the memory and frame rate in the session log every few seconds (crash_log.h).
+          // Beside it, a small readout (frames a second, heat, battery) the launcher can
+          // switch on.
 
           #import <UIKit/UIKit.h>
 
@@ -675,9 +639,6 @@ jobs:
           #include <string>
           #include <unordered_map>
           #include <vector>
-
-          #include <mach/mach.h>
-          #include <os/proc.h>
 
           #include "touch_model.h"
           #include "touch_options.h"
@@ -696,7 +657,7 @@ jobs:
           std::atomic<unsigned> g_hookCount{0};
 
           struct Settings {
-            bool bridge = true, pad = false, swipe = true, haptics = true, editButton = true;  // pad: classic, the game is shown a gamepad
+            bool bridge = true, pad = false, haptics = true, editButton = true;  // pad: the game is shown a gamepad
             float opacity = 0.4f, size = 1, stick = 125, lookFull = 840;
             bool fps = false, status = false;
             int corner = 2;
@@ -714,11 +675,11 @@ jobs:
             };
             Settings s;
             s.bridge = [d integerForKey:kTouchLayoutModeKey] == 0;
-            // The game is shown a gamepad (classic) or a keyboard and mouse (the input bridge), never both.
-            s.pad = !s.bridge;
-            s.swipe = [d integerForKey:kTouchCameraKey] == 0;
+            // (The classic layout is the stock gamepad one. Otherwise the game is shown a gamepad only if asked
+            // to: with keyboard and mouse only, it sees no controller at all, and plays as on a PC.)
+            s.pad = !s.bridge || [d integerForKey:kTouchDeviceKey] == 1;
             s.opacity = pick(kTouchOpacityKey, kTouchOpacities, 4);
-            s.size = pick(kTouchSizeKey, kTouchSizes, 3);
+            s.size = pick(kTouchSizeKey, kTouchSizes, 4);
             s.stick = pick(kTouchStickSizeKey, kTouchStickSizes, 3);
             s.lookFull = pick(kTouchLookSpeedKey, kTouchLookSpeeds, 4);
             s.haptics = [d integerForKey:kTouchHapticsKey] != 0;
@@ -732,27 +693,27 @@ jobs:
 
           NSString* LayoutKey() { return g_s.pad ? kTouchLayoutDataKey : kTouchLayoutDataKmKey; }
 
-          // The layouts to start from: the default ones, in this mode's kind of buttons only.
-          Layouts Fresh() {
-            Layouts l = DefaultLayouts(!g_s.pad);
-            Sanitize(&l, g_s.pad);
-            if (!g_s.swipe) EnsureLookStick(&l, g_s.pad);
-            return l;
-          }
-
           Layouts LoadLayouts() {
+            if (!g_s.bridge) return DefaultLayouts(false);
             Layouts l;
             NSString* text = [NSUserDefaults.standardUserDefaults stringForKey:LayoutKey()];
-            if (!(text.length && Parse(text.UTF8String, &l))) return Fresh();
-            Sanitize(&l, g_s.pad);
-            if (!g_s.swipe) EnsureLookStick(&l, g_s.pad);
-            return l;
+            if (text.length && Parse(text.UTF8String, &l)) return l;
+            return DefaultLayouts(!g_s.pad);
           }
 
           void SaveLayouts(const Layouts* l) {  // nullptr: forget the edits
             NSUserDefaults* d = NSUserDefaults.standardUserDefaults;
             if (!l) [d removeObjectForKey:LayoutKey()];
             else [d setObject:@(Serialize(*l).c_str()) forKey:LayoutKey()];
+          }
+
+          // Whether the game should see a gamepad: asked for, or some button is bound to one.
+          bool g_needPad = true;
+          void WorkOutNeedPad(const Layouts& l) {
+            bool need = g_s.pad;
+            for (const Layout& c : l.ctx)
+              for (const Button& b : c) need = need || b.bind.kind == kPad;
+            g_needPad = need;
           }
 
           Sint16 Axis(CGFloat v) { return Sint16(std::clamp(v, -1.0, 1.0) * 32767); }
@@ -951,9 +912,7 @@ jobs:
           @implementation GtaivTouchView {
             struct Track {
               int button = -1;  // index in the layout; else the stick (left) or the camera (right)
-              bool left = false;    // the stick that appears under the finger
-              bool look = false;    // a swipe that moves the camera
-              bool analog = false;  // on an on-screen stick (a button of the layout)
+              bool left = false;
               CGPoint start{}, at{}, last{}, grab{};
             };
             std::unordered_map<void*, Track> _tracks;
@@ -961,15 +920,12 @@ jobs:
             NSMutableArray<UILabel*>* _labels;
             Layouts _layouts;
             std::vector<char> _latched;
-            std::vector<CGPoint> _defl;  // how far each on-screen stick is pushed, -1..1
-            NSMutableArray* _nubs;       // each stick's thumb (NSNull for a button that is not one)
             Dirs _dirs;
             int _ctx;  // the layout shown; -1: none yet
             UIView* _ring;
             UIView* _knob;
             CGSize _laidOutFor;
             CGFloat _lookX, _lookY;
-            CGFloat _pendX, _pendY;  // mouse motion not sent yet (see tick)
             CFTimeInterval _lastTick;
             UIImpactFeedbackGenerator* _haptic;
 
@@ -986,7 +942,6 @@ jobs:
             UISegmentedControl* _kindSeg;
             UITableView* _pickTable;
             GtaivBindList* _pickList;
-            std::vector<int> _kinds;  // the kinds of binding the picker offers
           }
 
           - (instancetype)initWithFrame:(CGRect)frame {
@@ -996,8 +951,8 @@ jobs:
               self.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
               _buttons = [NSMutableArray array];
               _labels = [NSMutableArray array];
-              _nubs = [NSMutableArray array];
               _layouts = LoadLayouts();
+              WorkOutNeedPad(_layouts);
               _ctx = -1;
               _sel = -1;
               _ring = [self circle:NO];
@@ -1009,7 +964,7 @@ jobs:
                 _haptic = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight];
                 [_haptic prepare];
               }
-              if (g_s.editButton) [self buildEditUI];
+              if (g_s.bridge && g_s.editButton) [self buildEditUI];
             }
             return self;
           }
@@ -1049,9 +1004,6 @@ jobs:
           - (void)releaseAll {
             LiftEverything();
             _dirs = Dirs();
-            _pendX = _pendY = 0;
-            _lookX = _lookY = 0;
-            std::fill(_defl.begin(), _defl.end(), CGPointMake(0, 0));
             _tracks.clear();
             _ring.hidden = _knob.hidden = YES;
           }
@@ -1068,7 +1020,6 @@ jobs:
             UILabel* l = _labels[i];
             NSString* name = Str(b.label);
             l.text = _edit ? [NSString stringWithFormat:@"%@\n%@", name, Str(ShortName(b.bind))] : name;
-            l.hidden = !_edit && AnalogOf(b.bind) != kNoAnalog;  // (a stick has its thumb, not a name)
           }
 
           - (void)showLayout:(int)ctx {
@@ -1076,14 +1027,11 @@ jobs:
             for (UIView* v in _buttons) [v removeFromSuperview];
             [_buttons removeAllObjects];
             [_labels removeAllObjects];
-            [_nubs removeAllObjects];
             _ctx = ctx;
             _laidOutFor = self.bounds.size;
             _latched.assign([self curLayout].size(), 0);
-            _defl.assign([self curLayout].size(), CGPointMake(0, 0));
             for (const Button& b : [self curLayout]) {
               UIView* v = [self circle:b.main];
-              if (b.color) v.backgroundColor = [UIColor colorWithRed:((b.color >> 16) & 255) / 255.0 green:((b.color >> 8) & 255) / 255.0 blue:(b.color & 255) / 255.0 alpha:1];
               const CGFloat r = [self radiusOf:b];
               float hw, hh;
               HalfSize(b.shape, float(r), &hw, &hh);
@@ -1093,27 +1041,12 @@ jobs:
               UILabel* l = [[UILabel alloc] initWithFrame:v.bounds];
               l.numberOfLines = 3;
               l.textAlignment = NSTextAlignmentCenter;
-              // (Dark words on the light colours: the yellow one.)
-              l.textColor = (b.color == 0xF5B800) ? UIColor.blackColor : UIColor.whiteColor;
+              l.textColor = UIColor.whiteColor;
               l.font = [UIFont systemFontOfSize:std::clamp<CGFloat>(std::min<CGFloat>(hw, hh) * 0.42, 11, 24) weight:UIFontWeightSemibold];
               l.adjustsFontSizeToFitWidth = YES;
               l.minimumScaleFactor = 0.5;
               // (Drawn at full strength: the circle's alpha is the button's, not the words'.)
               [v addSubview:l];
-              if (AnalogOf(b.bind)) {  // a stick: a ring with a thumb in it
-                UIView* nub = [UIView new];
-                nub.userInteractionEnabled = NO;
-                nub.bounds = CGRectMake(0, 0, hw * 0.8, hw * 0.8);
-                nub.layer.cornerRadius = hw * 0.4;
-                nub.backgroundColor = [UIColor colorWithWhite:0.75 alpha:1];
-                nub.layer.borderColor = UIColor.whiteColor.CGColor;
-                nub.layer.borderWidth = 2;
-                nub.center = CGPointMake(hw, hh);
-                [v addSubview:nub];
-                [_nubs addObject:nub];
-              } else {
-                [_nubs addObject:[NSNull null]];
-              }
               [self insertSubview:v belowSubview:_ring];
               [_buttons addObject:v];
               [_labels addObject:l];
@@ -1143,16 +1076,9 @@ jobs:
                 [self updateEditUI];
                 continue;
               }
-              t.analog = t.button >= 0 && AnalogOf([self curLayout][t.button].bind) != kNoAnalog;
-              // The input bridge's left half is a stick that appears under the finger; classic has its own
-              // sticks. The camera: a swipe, if the setting says so (the right half only, in classic).
-              t.left = g_s.bridge && t.button < 0 && p.x < size.width / 2;
-              t.look = t.button < 0 && !t.left && g_s.swipe && (g_s.bridge || p.x >= size.width / 2);
+              t.left = t.button < 0 && p.x < size.width / 2;
               _tracks[(__bridge void*)touch] = t;
-              if (t.analog) {
-                if (_haptic) [_haptic impactOccurred];
-                [self moveAnalog:t.button to:p];
-              } else if (t.button >= 0) {
+              if (t.button >= 0) {
                 const Button& b = [self curLayout][t.button];
                 if (_haptic) [_haptic impactOccurred];
                 if (b.latch) {
@@ -1197,10 +1123,6 @@ jobs:
                 }
                 continue;
               }
-              if (t.analog) {
-                [self moveAnalog:t.button to:t.at];
-                continue;
-              }
               if (t.left) {
                 const CGFloat R = g_s.stick;
                 CGFloat dx = t.at.x - t.start.x, dy = t.at.y - t.start.y;
@@ -1212,45 +1134,6 @@ jobs:
                 _knob.center = CGPointMake(t.start.x + dx, t.start.y + dy);
                 [self moveStickX:dx / R y:dy / R];
               }
-            }
-          }
-
-          // ---- The on-screen sticks (a button of the layout bound to one)
-
-          - (void)placeNub:(int)i {
-            if (i < 0 || i >= int(_nubs.count) || ![_nubs[i] isKindOfClass:UIView.class]) return;
-            UIView* nub = _nubs[i];
-            const CGSize s = _buttons[i].bounds.size;
-            const CGFloat travel = s.width / 2 * 0.6;
-            nub.center = CGPointMake(s.width / 2 + _defl[i].x * travel, s.height / 2 + _defl[i].y * travel);
-          }
-
-          - (void)moveAnalog:(int)i to:(CGPoint)p {
-            if (i < 0 || i >= int([self curLayout].size()) || i >= int(_defl.size())) return;
-            const Button& b = [self curLayout][i];
-            const CGPoint c = [self placeOf:b];
-            const CGFloat travel = [self radiusOf:b] * 0.6;
-            CGFloat dx = (p.x - c.x) / travel, dy = (p.y - c.y) / travel;
-            const CGFloat len = std::hypot(dx, dy);
-            if (len > 1) {
-              dx /= len;
-              dy /= len;
-            }
-            _defl[i] = CGPointMake(dx, dy);
-            [self placeNub:i];
-            if (AnalogOf(b.bind) == kAnalogLeft && g_pad) {
-              SDL_SetJoystickVirtualAxis(g_pad, SDL_GAMEPAD_AXIS_LEFTX, Axis(dx));
-              SDL_SetJoystickVirtualAxis(g_pad, SDL_GAMEPAD_AXIS_LEFTY, Axis(dy));
-            }  // (the right one and the look stick are read each tick)
-          }
-
-          - (void)releaseAnalog:(int)i {
-            if (i < 0 || i >= int(_defl.size())) return;
-            _defl[i] = CGPointMake(0, 0);
-            [self placeNub:i];
-            if (i < int([self curLayout].size()) && AnalogOf([self curLayout][i].bind) == kAnalogLeft && g_pad) {
-              SDL_SetJoystickVirtualAxis(g_pad, SDL_GAMEPAD_AXIS_LEFTX, 0);
-              SDL_SetJoystickVirtualAxis(g_pad, SDL_GAMEPAD_AXIS_LEFTY, 0);
             }
           }
 
@@ -1283,9 +1166,7 @@ jobs:
                 if (t.button >= 0) [self save];
                 continue;
               }
-              if (t.analog) {
-                [self releaseAnalog:t.button];
-              } else if (t.button >= 0) {
+              if (t.button >= 0) {
                 const Button& b = [self curLayout][t.button];
                 if (!b.latch) {
                   [self fire:b.bind down:false];
@@ -1314,57 +1195,15 @@ jobs:
             if (_edit) return;
             CGFloat dx = 0, dy = 0;
             for (auto& [key, t] : _tracks) {
-              if (!t.look) continue;
+              if (t.button >= 0 || t.left) continue;
               dx += t.at.x - t.last.x;
               dy += t.at.y - t.last.y;
               t.last = t.at;
             }
-            // The on-screen sticks that are not the left one: the right (a gamepad's) and the look stick.
-            CGPoint right = CGPointMake(0, 0), lookStick = CGPointMake(0, 0);
-            bool rightHeld = false;
-            const Layout& layout = [self curLayout];
-            for (size_t i = 0; i < layout.size() && i < _defl.size(); i++) {
-              const int a = AnalogOf(layout[i].bind);
-              if (a == kAnalogRight) {
-                right.x += _defl[i].x;
-                right.y += _defl[i].y;
-                rightHeld = rightHeld || _defl[i].x != 0 || _defl[i].y != 0;
-              } else if (a == kAnalogLook) {
-                lookStick.x += _defl[i].x;
-                lookStick.y += _defl[i].y;
-              }
-            }
-            if (!g_s.pad) {
-              if (_ctx == kMenu) return;
-              // The mouse. (A pad's stick and the mouse look at the same speed at the default setting.)
+            if (!g_s.pad && _ctx != kMenu) {
+              // (A pad's stick and the mouse look at the same speed at the default setting.)
               const CGFloat gain = kLookFullSpeedBase / g_s.lookFull * 1.5;
-              // A fast swipe would reach the game as one huge step in one frame, and the camera would jump.
-              // So the motion waits in _pend, and each tick sends a share of what waits (the time constant
-              // is 30 ms): the same total, spread over a few frames, the end of a swipe running out smoothly.
-              _pendX += dx * gain;
-              _pendY += dy * gain;
-              // The look stick: a speed, so much a second as it is pushed (a full push turns about as fast
-              // as a quick swipe).
-              const CGFloat rate = 900 * kLookFullSpeedBase / g_s.lookFull;
-              _pendX += lookStick.x * rate * dt;
-              _pendY += lookStick.y * rate * dt;
-              const CGFloat share = 1 - std::exp(-dt / 0.03);
-              float sx = float(_pendX * share), sy = float(_pendY * share);
-              if (std::fabs(_pendX) < 0.5) sx = float(_pendX);  // (the last of it goes at once)
-              if (std::fabs(_pendY) < 0.5) sy = float(_pendY);
-              _pendX -= sx;
-              _pendY -= sy;
-              if (sx != 0 || sy != 0) PushMouseMove(sx, sy);
-              return;
-            }
-            // The gamepad's right stick: the on-screen one if it is held, else the swipe, eased so that a
-            // stopped finger stops it.
-            if (rightHeld) {
-              _lookX = _lookY = 0;
-              if (g_pad) {
-                SDL_SetJoystickVirtualAxis(g_pad, SDL_GAMEPAD_AXIS_RIGHTX, Axis(right.x));
-                SDL_SetJoystickVirtualAxis(g_pad, SDL_GAMEPAD_AXIS_RIGHTY, Axis(right.y));
-              }
+              if (dx != 0 || dy != 0) PushMouseMove(float(dx * gain), float(dy * gain));
               return;
             }
             const CGFloat ease = 1 - std::pow(0.5, dt * 60);  // a half each 60th of a second
@@ -1469,6 +1308,7 @@ jobs:
 
           - (void)save {
             SaveLayouts(&_layouts);
+            WorkOutNeedPad(_layouts);
           }
 
           - (void)disarmReset {
@@ -1496,7 +1336,7 @@ jobs:
               case 3: {  // add
                 if ([self curLayout].size() >= 40) break;
                 Button b;
-                b.bind = g_s.pad ? Bind{kPad, SDL_GAMEPAD_BUTTON_SOUTH} : Bind{kKey, Kc('E')};
+                b.bind = {kPad, SDL_GAMEPAD_BUTTON_SOUTH};
                 b.label = ShortName(b.bind);
                 b.x = 0.5f;
                 b.y = 0.5f;
@@ -1520,8 +1360,9 @@ jobs:
                   [self performSelector:@selector(disarmReset) withObject:nil afterDelay:3];
                 } else {
                   _resetArmed = NO;
-                  _layouts = Fresh();
+                  _layouts = g_s.bridge ? DefaultLayouts(!g_s.pad) : DefaultLayouts(false);
                   SaveLayouts(nullptr);
+                  WorkOutNeedPad(_layouts);
                   _sel = -1;
                   _ctx = -1;
                 }
@@ -1548,7 +1389,6 @@ jobs:
               case 11:  // the next shape
                 if (has) {
                   Button& b = [self curLayout][_sel];
-                  if (AnalogOf(b.bind)) break;  // (a stick is round)
                   b.shape = (b.shape + 1) % kShapeCount;
                   _ctx = -1;
                   [self save];
@@ -1577,17 +1417,11 @@ jobs:
             _picker.backgroundColor = [UIColor colorWithWhite:0.08 alpha:0.97];
             _picker.layer.cornerRadius = 14;
             _picker.layer.masksToBounds = YES;
-            // Only what the layout's mode shows the game: a gamepad's buttons, or the keyboard and the mouse.
-            _kinds = g_s.pad ? std::vector<int>{kPad} : std::vector<int>{kKey, kMouse};
-            NSMutableArray* names = [NSMutableArray array];
-            for (int k : _kinds) [names addObject:k == kPad ? @"Gamepad" : k == kKey ? @"Keyboard" : @"Mouse"];
-            _kindSeg = [[UISegmentedControl alloc] initWithItems:names];
-            const auto at = std::find(_kinds.begin(), _kinds.end(), cur.kind);
-            const int shown = at == _kinds.end() ? _kinds[0] : cur.kind;
-            _kindSeg.selectedSegmentIndex = std::find(_kinds.begin(), _kinds.end(), shown) - _kinds.begin();
+            _kindSeg = [[UISegmentedControl alloc] initWithItems:@[ @"Gamepad", @"Keyboard", @"Mouse" ]];
+            _kindSeg.selectedSegmentIndex = std::clamp(cur.kind, 1, 3) - 1;
             [_kindSeg addTarget:self action:@selector(kindChanged:) forControlEvents:UIControlEventValueChanged];
             _pickList = [GtaivBindList new];
-            _pickList.kind = shown;
+            _pickList.kind = std::clamp(cur.kind, 1, 3);
             _pickList.current = cur;
             __weak GtaivTouchView* weak = self;
             _pickList.onPick = ^(Bind b) { [weak picked:b]; };
@@ -1602,7 +1436,7 @@ jobs:
           }
 
           - (void)kindChanged:(UISegmentedControl*)seg {
-            _pickList.kind = _kinds[std::clamp<NSInteger>(seg.selectedSegmentIndex, 0, NSInteger(_kinds.size()) - 1)];
+            _pickList.kind = int(seg.selectedSegmentIndex) + 1;
             [_pickTable reloadData];
           }
 
@@ -1613,7 +1447,6 @@ jobs:
               // player or the layout chose (Fire, Jump) stays.
               if (btn.label == ShortName(btn.bind) || btn.label == BindName(btn.bind) || btn.label.empty()) btn.label = ShortName(b);
               btn.bind = b;
-              if (AnalogOf(b)) btn.shape = kCircle;
               [self save];
             }
             [self closePicker];
@@ -1633,32 +1466,14 @@ jobs:
 
           // ---- The readout: frames a second, heat, battery ----
 
-          static int GameFps();
-
           @interface GtaivTouchDriver : NSObject
           @property(strong) GtaivTouchView* view;
           @property(strong) UILabel* readout;
           @property CFTimeInterval readoutAt;
           - (void)frame:(CADisplayLink*)link;
-          - (void)breadcrumb;
           @end
 
           @implementation GtaivTouchDriver
-
-          // A line in the session log (stderr: crash_log.h keeps it) every few seconds, so that a log from a
-          // game that was closed by the system shows how much memory it had left and how it was running.
-          - (void)breadcrumb {
-            static CFTimeInterval last = 0;
-            const CFTimeInterval now = CACurrentMediaTime();
-            if (now - last < 5) return;
-            last = now;
-            task_vm_info_data_t vm{};
-            mach_msg_type_number_t n = TASK_VM_INFO_COUNT;
-            const bool ok = task_info(mach_task_self(), TASK_VM_INFO, reinterpret_cast<task_info_t>(&vm), &n) == KERN_SUCCESS;
-            std::fprintf(stderr, "[state] fps %d, context %d, footprint %llu MB, %zu MB left, heat %ld%s\n", GameFps(),
-                         g_context.load(), ok ? (unsigned long long)(vm.phys_footprint >> 20) : 0ULL, os_proc_available_memory() >> 20,
-                         long(NSProcessInfo.processInfo.thermalState), NSProcessInfo.processInfo.lowPowerModeEnabled ? ", low power" : "");
-          }
 
           - (UIView*)topView {
             for (UIScene* scene in UIApplication.sharedApplication.connectedScenes)
@@ -1734,13 +1549,12 @@ jobs:
 
           - (void)frame:(CADisplayLink*)link {
             if (!(SDL_WasInit(SDL_INIT_VIDEO) & SDL_INIT_VIDEO)) return;
-            [self breadcrumb];
             UIView* top = [self topView];
             if (top) [self updateReadout:top];
             if (!(SDL_WasInit(SDL_INIT_GAMEPAD) & SDL_INIT_GAMEPAD)) return;  // (the game's first look at pads)
-            // (The input bridge shows the game a keyboard and mouse only: no virtual pad, so no controller.)
+            // (With keyboard and mouse only there is no virtual pad: the game sees no controller.)
             const bool real = RealPad();
-            if (real || !g_s.pad) DetachPad();
+            if (real || !g_needPad) DetachPad();
             else AttachPad();
             if (!self.view) {
               if (!top) return;
@@ -1761,7 +1575,7 @@ jobs:
             g_s = LoadSettings();
             static GtaivTouchDriver* driver = [GtaivTouchDriver new];
             CADisplayLink* link = [CADisplayLink displayLinkWithTarget:driver selector:@selector(frame:)];
-            link.preferredFrameRateRange = CAFrameRateRangeMake(60, 120, 120);
+            link.preferredFrameRateRange = CAFrameRateRangeMake(30, 60, 60);
             [link addToRunLoop:NSRunLoop.mainRunLoop forMode:NSDefaultRunLoopMode];
           }
 
@@ -1773,248 +1587,6 @@ jobs:
             g_hookCount.store(n + 1);
           }
           IB_FILE_END
-          cat > src/crash_log.h <<'IB_FILE_END'
-          // The session log and the crash log. A phone has no console, so the game's own messages (what the
-          // runtime writes to stderr and stdout, including its "FATAL: ... fault at ..." report with the
-          // thread, the address and the caller) go to Documents/Logs/session.log instead; a line of memory
-          // and frame rate is added every few seconds (touch_ios.mm). Signals the runtime does not handle
-          // (abort, an illegal instruction, a trap, a floating point fault) and uncaught exceptions write
-          // their stack there too.
-          //
-          // At the next start the log of a session that did not end cleanly (it was in front when it
-          // ended: a crash, a force-quit, or the system closing it for memory) is kept as crash.log; the
-          // launcher offers it to share. Plain POSIX below; the Objective-C part at the end is for the app.
-          // Included by launcher_ios.mm only (it holds the start-up code).
-          #pragma once
-
-          #include <errno.h>
-          #include <execinfo.h>
-          #include <fcntl.h>
-          #include <signal.h>
-          #include <sys/stat.h>
-          #include <sys/types.h>
-          #include <unistd.h>
-
-          #include <atomic>
-          #include <cstdio>
-          #include <cstdlib>
-          #include <cstring>
-          #include <ctime>
-          #include <chrono>
-          #include <exception>
-          #include <initializer_list>
-          #include <thread>
-
-          #ifdef __APPLE__
-          #include <mach-o/dyld.h>
-          #include <sys/sysctl.h>
-          #endif
-
-          namespace lpmlog {
-
-          inline int g_fd = -1;
-          inline char g_session[1024], g_crash[1024], g_previous[1024], g_marker[1024];
-          inline bool g_prevUnclean = false;
-
-          inline bool Exists(const char* path) {
-            struct stat st;
-            return stat(path, &st) == 0;
-          }
-
-          inline void WriteAll(int fd, const char* s, size_t n) {
-            while (n) {
-              const ssize_t w = write(fd, s, n);
-              if (w < 0) {
-                if (errno == EINTR) continue;
-                return;
-              }
-              s += w;
-              n -= size_t(w);
-            }
-          }
-
-          // What goes to the log from a signal handler: no allocation, no stdio.
-          inline void Say(const char* s) { WriteAll(2, s, std::strlen(s)); }
-
-          inline const char* SignalName(int sig) {
-            switch (sig) {
-              case SIGABRT: return "SIGABRT (abort: an assertion or a fatal error)";
-              case SIGILL: return "SIGILL (illegal instruction)";
-              case SIGFPE: return "SIGFPE (arithmetic fault)";
-              case SIGTRAP: return "SIGTRAP (trap: a failed check)";
-              case SIGSEGV: return "SIGSEGV";
-              case SIGBUS: return "SIGBUS";
-              default: return "signal";
-            }
-          }
-
-          inline void Stack() {
-            void* frames[64];
-            const int n = backtrace(frames, 64);
-            backtrace_symbols_fd(frames, n, 2);
-          #ifdef __APPLE__
-            // The load addresses of the game's own images, to turn the addresses above into functions.
-            Say("images (name, header address):\n");
-            const uint32_t count = _dyld_image_count();
-            for (uint32_t i = 0; i < count; i++) {
-              const char* name = _dyld_get_image_name(i);
-              if (!name || (!std::strstr(name, ".app/") && !std::strstr(name, "librecomp") && !std::strstr(name, "SDL"))) continue;
-              char line[1200];
-              std::snprintf(line, sizeof line, "  %s %p\n", name, static_cast<const void*>(_dyld_get_image_header(i)));
-              Say(line);
-            }
-          #endif
-          }
-
-          inline void OnSignal(int sig, siginfo_t* info, void*) {
-            static std::atomic<int> busy{0};
-            if (busy.exchange(1)) _exit(128 + sig);  // (a fault inside this handler)
-            char b[256];
-            std::snprintf(b, sizeof b, "\n=== %s, fault address %p ===\n", SignalName(sig), info ? info->si_addr : nullptr);
-            Say(b);
-            Stack();
-            Say("=== end of crash report ===\n");
-            fsync(2);
-            signal(sig, SIG_DFL);
-            raise(sig);
-          }
-
-          inline void OnTerminate() {
-            Say("\n=== uncaught C++ exception ===\n");
-            try {
-              if (std::exception_ptr e = std::current_exception()) std::rethrow_exception(e);
-              Say("(none in flight)\n");
-            } catch (const std::exception& x) {
-              Say(x.what());
-              Say("\n");
-            } catch (...) {
-              Say("(not a std::exception)\n");
-            }
-            Stack();
-            std::abort();
-          }
-
-          // The marker file: there while the app is in front. If it is there at the next start, the last
-          // session did not end cleanly.
-          inline void MarkRunning(bool running) {
-            if (!g_marker[0]) return;
-            if (running) {
-              const int fd = open(g_marker, O_WRONLY | O_CREAT | O_TRUNC, 0644);
-              if (fd >= 0) close(fd);
-            } else {
-              unlink(g_marker);
-            }
-          }
-
-          // Keeps the session log from growing without end: past 8 MB, the last 2 MB stay.
-          inline void TrimLoop() {
-            for (;;) {
-              std::this_thread::sleep_for(std::chrono::seconds(10));
-              struct stat st;
-              if (g_fd < 0 || fstat(g_fd, &st) != 0 || st.st_size < (8 << 20)) continue;
-              const int rd = open(g_session, O_RDONLY);
-              if (rd < 0) continue;
-              constexpr off_t kKeep = 2 << 20;
-              static char tail[kKeep];
-              const ssize_t got = pread(rd, tail, kKeep, st.st_size - kKeep);
-              close(rd);
-              if (got <= 0) continue;
-              if (ftruncate(g_fd, 0) != 0) continue;
-              const char* note = "[log] the start of this log was cut to keep it small\n";
-              WriteAll(g_fd, note, std::strlen(note));
-              WriteAll(g_fd, tail, size_t(got));
-            }
-          }
-
-          // dir: where the logs live (made if need be).
-          inline void Start(const char* dir) {
-            std::snprintf(g_session, sizeof g_session, "%s/session.log", dir);
-            std::snprintf(g_crash, sizeof g_crash, "%s/crash.log", dir);
-            std::snprintf(g_previous, sizeof g_previous, "%s/previous.log", dir);
-            std::snprintf(g_marker, sizeof g_marker, "%s/running", dir);
-            mkdir(dir, 0755);
-            g_prevUnclean = Exists(g_marker);
-            if (Exists(g_session)) {
-              // A session that did not end cleanly is the one to keep; any other is just the one before.
-              const char* to = g_prevUnclean ? g_crash : g_previous;
-              unlink(to);
-              rename(g_session, to);
-            }
-            g_fd = open(g_session, O_WRONLY | O_CREAT | O_TRUNC | O_APPEND, 0644);
-            if (g_fd < 0) return;
-            dup2(g_fd, 2);
-            dup2(g_fd, 1);
-            setvbuf(stdout, nullptr, _IOLBF, 0);
-            setvbuf(stderr, nullptr, _IONBF, 0);
-            MarkRunning(true);
-            std::atexit([] { MarkRunning(false); });
-            const time_t now = time(nullptr);
-            char when[64] = "?";
-            std::strftime(when, sizeof when, "%Y-%m-%d %H:%M:%S %z", std::localtime(&now));
-            std::fprintf(stderr, "[log] session started %s, pid %d%s\n", when, int(getpid()),
-                         g_prevUnclean ? "; the last session did not end cleanly (saved as crash.log)" : "");
-          #ifdef __APPLE__
-            char model[64] = "?";
-            size_t n = sizeof model;
-            sysctlbyname("hw.machine", model, &n, nullptr, 0);
-            std::fprintf(stderr, "[log] device %s\n", model);
-          #endif
-            struct sigaction sa;
-            std::memset(&sa, 0, sizeof sa);
-            sa.sa_sigaction = OnSignal;
-            sigemptyset(&sa.sa_mask);
-            sa.sa_flags = SA_SIGINFO | SA_NODEFER | SA_RESETHAND;
-            // (Not SIGSEGV and SIGBUS: the runtime has its own handler for them, and prints its report.)
-            for (int sig : {SIGABRT, SIGILL, SIGFPE, SIGTRAP}) sigaction(sig, &sa, nullptr);
-            std::set_terminate(OnTerminate);
-            void* warm[2];
-            backtrace(warm, 2);  // (loads what backtrace needs, outside any signal handler)
-            std::thread(TrimLoop).detach();
-          }
-
-          }  // namespace lpmlog
-
-          #ifdef __OBJC__
-          #import <UIKit/UIKit.h>
-
-          namespace lpmlog {
-
-          inline NSString* Dir() { return [NSHomeDirectory() stringByAppendingPathComponent:@"Documents/Logs"]; }
-
-          inline void OnException(NSException* e) {
-            Say("\n=== uncaught Objective-C exception ===\n");
-            Say(e.name.UTF8String ?: "?");
-            Say(": ");
-            Say(e.reason.UTF8String ?: "?");
-            Say("\n");
-            for (NSString* line in e.callStackSymbols) {
-              Say(line.UTF8String ?: "");
-              Say("\n");
-            }
-            fsync(2);
-          }
-
-          inline void Init() {
-            Start(Dir().fileSystemRepresentation);
-            NSSetUncaughtExceptionHandler(&OnException);
-            NSProcessInfo* p = NSProcessInfo.processInfo;
-            std::fprintf(stderr, "[log] %s, iOS %s, %llu MB of memory\n", NSBundle.mainBundle.bundleIdentifier.UTF8String ?: "?",
-                         UIDevice.currentDevice.systemVersion.UTF8String ?: "?", (unsigned long long)(p.physicalMemory >> 20));
-            NSNotificationCenter* nc = NSNotificationCenter.defaultCenter;
-            [nc addObserverForName:UIApplicationDidEnterBackgroundNotification object:nil queue:nil usingBlock:^(NSNotification*) { MarkRunning(false); }];
-            [nc addObserverForName:UIApplicationWillTerminateNotification object:nil queue:nil usingBlock:^(NSNotification*) { MarkRunning(false); }];
-            [nc addObserverForName:UIApplicationWillEnterForegroundNotification object:nil queue:nil usingBlock:^(NSNotification*) { MarkRunning(true); }];
-          }
-
-          }  // namespace lpmlog
-
-          __attribute__((constructor)) static void LpmLogInit() {
-            @autoreleasepool {
-              lpmlog::Init();
-            }
-          }
-          #endif
-          IB_FILE_END
           cat > "$RUNNER_TEMP/patch_launcher.py" <<'IB_PY_END'
           import sys
           p=sys.argv[1]
@@ -2023,25 +1595,15 @@ jobs:
               global s
               assert s.count(old)==1, old
               s=s.replace(old,new)
-          rep('#include "launcher_options.h"\n','#include "launcher_options.h"\n#include "touch_options.h"\n#include "crash_log.h"\n')
-          rep('kGraphics, kFixesSection, kSectionCount, kShaders }','kGraphics, kTouchSection, kDiagSection, kFixesSection, kSectionCount, kShaders }')
-          rep('    case kFixesSection: return @"Fixes";\n','    case kTouchSection: return @"Touch controls";\n    case kDiagSection: return @"Crash logs";\n    case kFixesSection: return @"Fixes";\n')
+          rep('#include "launcher_options.h"\n','#include "launcher_options.h"\n#include "touch_options.h"\n')
+          rep('kGraphics, kFixesSection, kSectionCount, kShaders }','kGraphics, kTouchSection, kFixesSection, kSectionCount, kShaders }')
+          rep('    case kFixesSection: return @"Fixes";\n','    case kTouchSection: return @"Touch controls";\n    case kFixesSection: return @"Fixes";\n')
           rep('  // An episode\'s folder the game will not take,','''  if (s == kTouchSection)
-              return @"Input bridge shows the game a keyboard and a mouse only; Classic shows it an Xbox 360 gamepad only. Tap the gear at the top of the screen in game to move, resize, reshape, add and re-bind buttons (a layout offers only what its mode has). Changes apply on the next start.";
-            if (s == kDiagSection)
-              return lpmlog::g_prevUnclean
-                         ? @"The last session did not end cleanly: a crash, a force-quit, or iOS closing the app for memory. Share the crash log and send it to whoever is fixing the game."
-                         : @"If the game crashes or iOS closes it, open the app again and share the crash log. The log of this session helps when the game freezes or misbehaves without closing.";
+              return @"Input bridge: tap the gear at the top of the screen in game to move, resize, reshape, add and re-bind "
+                     @"buttons to gamepad buttons, keyboard keys or mouse buttons. Changes apply on the next start. With \\"Keyboard + mouse\\" the game is shown no controller at all.";
             // An episode\'s folder the game will not take,''')
-          rep('    case kFixesSection: return ShownFixCount();\n','    case kTouchSection: return TouchGroups().count + 1;  // its groups, then a reset\n    case kDiagSection: return 3;  // the crash log, the session log, delete\n    case kFixesSection: return ShownFixCount();\n')
-          rep('  NSString* key;\n  if (ip.section == kGame ||','''  if (ip.section == kDiagSection) {
-              static NSString* const titles[3] = {@"Share the last crash log", @"Share this session\'s log", @"Delete the logs"};
-              cell.textLabel.text = titles[std::clamp<NSInteger>(ip.row, 0, 2)];
-              cell.textLabel.textColor = ip.row == 2 ? UIColor.systemRedColor : UIColor.whiteColor;
-              cell.selectionStyle = UITableViewCellSelectionStyleDefault;
-              return cell;
-            }
-            if (ip.section == kTouchSection) {
+          rep('    case kFixesSection: return ShownFixCount();\n','    case kTouchSection: return TouchGroups().count + 1;  // its groups, then a reset\n    case kFixesSection: return ShownFixCount();\n')
+          rep('  NSString* key;\n  if (ip.section == kGame ||','''  if (ip.section == kTouchSection) {
               if (ip.row == NSInteger(TouchGroups().count)) {
                 cell.textLabel.text = @"Reset edited touch layout";
                 cell.textLabel.textColor = UIColor.systemRedColor;
@@ -2054,31 +1616,7 @@ jobs:
             }
             NSString* key;
             if (ip.section == kGame ||''')
-          rep('''  if (ip.section != kGame || ip.row != NSInteger(GameRows().count) || !self.shaderPreparation.canCompile) return;''','''  if (ip.section == kDiagSection) {
-              if (ip.row == 2) {
-                unlink(lpmlog::g_crash);
-                unlink(lpmlog::g_previous);
-                if (lpmlog::g_fd >= 0) (void)!ftruncate(lpmlog::g_fd, 0);
-              } else {
-                NSString* path = [NSString stringWithUTF8String:ip.row == 0 ? lpmlog::g_crash : lpmlog::g_session];
-                if (![NSFileManager.defaultManager fileExistsAtPath:path]) {
-                  UIAlertController* none = [UIAlertController alertControllerWithTitle:@"No log yet" message:ip.row == 0 ? @"There is no crash log: the last session ended cleanly." : @"This session has not written anything yet." preferredStyle:UIAlertControllerStyleAlert];
-                  [none addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
-                  [self presentViewController:none animated:YES completion:nil];
-                  return;
-                }
-                // (A copy under a name that says what it is, for the share sheet.)
-                NSString* copy = [NSTemporaryDirectory() stringByAppendingPathComponent:ip.row == 0 ? @"LibertyProMax-crash.log" : @"LibertyProMax-session.log"];
-                [NSFileManager.defaultManager removeItemAtPath:copy error:nil];
-                [NSFileManager.defaultManager copyItemAtPath:path toPath:copy error:nil];
-                UIActivityViewController* share = [[UIActivityViewController alloc] initWithActivityItems:@[ [NSURL fileURLWithPath:copy] ] applicationActivities:nil];
-                share.popoverPresentationController.sourceView = self.view;
-                share.popoverPresentationController.sourceRect = CGRectMake(CGRectGetMidX(self.view.bounds), CGRectGetMidY(self.view.bounds), 1, 1);
-                [self presentViewController:share animated:YES completion:nil];
-              }
-              return;
-            }
-            if (ip.section == kTouchSection) {
+          rep('''  if (ip.section != kGame || ip.row != NSInteger(GameRows().count) || !self.shaderPreparation.canCompile) return;''','''  if (ip.section == kTouchSection) {
               if (ip.row == NSInteger(TouchGroups().count)) {
                 [_d removeObjectForKey:kTouchLayoutDataKey];
                 [_d removeObjectForKey:kTouchLayoutDataKmKey];
@@ -2165,7 +1703,7 @@ jobs:
           IB_PY_END
           python3 -I "$RUNNER_TEMP/patch_launcher.py" src/launcher_ios.mm
           git status --short
-          echo "input bridge and crash log: installed"
+          echo "input bridge: installed"
 
       - name: Lifter (Mac build, first pass)
         working-directory: lpm
@@ -2258,7 +1796,7 @@ jobs:
           (cd out/ipa && zip -qry LibertyProMax-unsigned.ipa Payload)
           ls -lh out/ipa/LibertyProMax-unsigned.ipa
 
-      - name: Protect the IPA (password-protected 7z when IPA_PASS is set)
+      - name: Protect the IPA
         working-directory: lpm
         env:
           IPA_PASS: ${{ secrets.IPA_PASS }}
@@ -2266,27 +1804,32 @@ jobs:
           if [ -n "$IPA_PASS" ]; then
             echo "::add-mask::$IPA_PASS"
             rm -f out/ipa/LibertyProMax-ipa.7z
-            (cd out/ipa && 7zz a -t7z -mx=0 -mhe=on -p"$IPA_PASS" LibertyProMax-ipa.7z LibertyProMax-unsigned.ipa)
-            echo "ARTIFACT_PATH=lpm/out/ipa/LibertyProMax-ipa.7z" >> "$GITHUB_ENV"
+            # AES-256, file names encrypted (-mhe); -mx=0 because an IPA is a zip already
+            7zz a -t7z -mx=0 -mhe=on -p"$IPA_PASS" out/ipa/LibertyProMax-ipa.7z out/ipa/LibertyProMax-unsigned.ipa
+            7zz t -p"$IPA_PASS" out/ipa/LibertyProMax-ipa.7z
+            ls -lh out/ipa/LibertyProMax-ipa.7z
+            echo "UPLOAD_PATH=lpm/out/ipa/LibertyProMax-ipa.7z" >> "$GITHUB_ENV"
           else
-            echo "ARTIFACT_PATH=lpm/out/ipa/LibertyProMax-unsigned.ipa" >> "$GITHUB_ENV"
+            echo "IPA_PASS not set: uploading the plain .ipa"
+            echo "UPLOAD_PATH=lpm/out/ipa/LibertyProMax-unsigned.ipa" >> "$GITHUB_ENV"
           fi
 
       - name: Upload IPA
         uses: actions/upload-artifact@v4
         with:
           name: LibertyProMax-ipa
-          path: ${{ env.ARTIFACT_PATH }}
+          path: ${{ env.UPLOAD_PATH }}
           retention-days: 7
           if-no-files-found: error
 
-      - name: Remove GTAIV.7z from the repo (public repo, good build only)
-        if: ${{ success() && github.event.repository.private == false }}
+      - name: Remove GTAIV.7z from the branch (public repos only)
+        if: ${{ success() && env.REPO_PRIVATE != 'true' }}
+        continue-on-error: true
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          if git ls-files --error-unmatch GTAIV.7z >/dev/null 2>&1; then
-            git rm -q GTAIV.7z
-            git commit -q -m "Remove GTAIV.7z after a good build"
-            git push origin HEAD:"${GITHUB_REF_NAME}"
-          fi
+          git rm -q --ignore-unmatch GTAIV.7z
+          if git diff --cached --quiet; then echo "GTAIV.7z is already gone"; exit 0; fi
+          git commit -q -m "Remove GTAIV.7z after a successful build"
+          git push
+          echo "::warning::GTAIV.7z is deleted from the branch but stays in the git history (and in forks). Anyone can still download that commit's copy and try the password offline."
