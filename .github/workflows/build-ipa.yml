@@ -272,15 +272,15 @@ jobs:
             l.push_back(Pad("Back", 0.44f, 0.09f, 120, SDL_GAMEPAD_BUTTON_BACK, kCircle));
             l.push_back(Pad("Start", 0.56f, 0.09f, 120, SDL_GAMEPAD_BUTTON_START, kCircle));
             l.push_back(Pad("L", 0.12f, 0.70f, 300, kLeftStick, kCircle, kGrey));
-            l.push_back(Pad("\xE2\x96\xB2", 0.31f, 0.575f, 125, SDL_GAMEPAD_BUTTON_DPAD_UP, kSquare));
-            l.push_back(Pad("\xE2\x96\xBC", 0.31f, 0.865f, 125, SDL_GAMEPAD_BUTTON_DPAD_DOWN, kSquare));
-            l.push_back(Pad("\xE2\x97\x80", 0.245f, 0.72f, 125, SDL_GAMEPAD_BUTTON_DPAD_LEFT, kSquare));
-            l.push_back(Pad("\xE2\x96\xB6", 0.375f, 0.72f, 125, SDL_GAMEPAD_BUTTON_DPAD_RIGHT, kSquare));
+            l.push_back(Pad("\xE2\x96\xB2", 0.31f, 0.575f, 150, SDL_GAMEPAD_BUTTON_DPAD_UP, kSquare));
+            l.push_back(Pad("\xE2\x96\xBC", 0.31f, 0.865f, 150, SDL_GAMEPAD_BUTTON_DPAD_DOWN, kSquare));
+            l.push_back(Pad("\xE2\x97\x80", 0.235f, 0.72f, 150, SDL_GAMEPAD_BUTTON_DPAD_LEFT, kSquare));
+            l.push_back(Pad("\xE2\x96\xB6", 0.385f, 0.72f, 150, SDL_GAMEPAD_BUTTON_DPAD_RIGHT, kSquare));
             l.push_back(Pad("R", 0.62f, 0.72f, 300, kRightStick, kCircle, kGrey));
-            l.push_back(Pad("Y", 0.855f, 0.36f, 185, SDL_GAMEPAD_BUTTON_NORTH, kCircle, kYellow));
-            l.push_back(Pad("A", 0.855f, 0.76f, 185, SDL_GAMEPAD_BUTTON_SOUTH, kCircle, kGreen));
-            l.push_back(Pad("X", 0.78f, 0.56f, 185, SDL_GAMEPAD_BUTTON_WEST, kCircle, kBlue));
-            l.push_back(Pad("B", 0.93f, 0.56f, 185, SDL_GAMEPAD_BUTTON_EAST, kCircle, kRed));
+            l.push_back(Pad("Y", 0.845f, 0.36f, 185, SDL_GAMEPAD_BUTTON_NORTH, kCircle, kYellow));
+            l.push_back(Pad("A", 0.845f, 0.76f, 185, SDL_GAMEPAD_BUTTON_SOUTH, kCircle, kGreen));
+            l.push_back(Pad("X", 0.77f, 0.56f, 185, SDL_GAMEPAD_BUTTON_WEST, kCircle, kBlue));
+            l.push_back(Pad("B", 0.915f, 0.56f, 185, SDL_GAMEPAD_BUTTON_EAST, kCircle, kRed));
             return l;
           }
 
@@ -1090,6 +1090,11 @@ jobs:
             for (size_t i = 0; i < _nubs.count && i < _defl.size(); i++) [self placeNub:int(i)];
             _tracks.clear();
             _ring.hidden = _knob.hidden = YES;
+            for (size_t i = 0; i < _held.size() && i < _buttons.count; i++) {
+              if (!_held[i]) continue;
+              _held[i] = 0;
+              [self paint:int(i) pressed:i < _latched.size() && _latched[i]];
+            }
           }
 
           // ---- Drawing the buttons
@@ -1141,8 +1146,9 @@ jobs:
                 l.text = @"";
                 UIView* nub = [UIView new];
                 nub.userInteractionEnabled = NO;
-                nub.bounds = CGRectMake(0, 0, hw * 0.8, hw * 0.8);
-                nub.layer.cornerRadius = hw * 0.4;
+                const CGFloat nubSize = std::min(hw, hh) * 0.8;  // (inside the ring for a wide or a tall one too)
+                nub.bounds = CGRectMake(0, 0, nubSize, nubSize);
+                nub.layer.cornerRadius = nubSize / 2;
                 nub.backgroundColor = [UIColor colorWithWhite:0.75 alpha:1];
                 nub.center = CGPointMake(hw, hh);
                 [v addSubview:nub];
@@ -1200,7 +1206,7 @@ jobs:
                   [self fire:b.bind down:_latched[t.button]];
                 } else {
                   [self fire:b.bind down:true];
-                  _held[t.button] = 1;
+                  if (size_t(t.button) < _held.size()) _held[t.button] = 1;
                   [self paint:t.button pressed:YES];
                 }
                 [self styleButtonKeepingPress:t.button];
@@ -1285,7 +1291,9 @@ jobs:
             if (i < 0 || i >= int([self curLayout].size()) || i >= int(_defl.size())) return;
             const Button& b = [self curLayout][i];
             const CGPoint c = [self placeOf:b];
-            const CGFloat travel = [self radiusOf:b] * 0.6;
+            float hw, hh;
+            HalfSize(b.shape, float([self radiusOf:b]), &hw, &hh);
+            const CGFloat travel = std::min(hw, hh) * 0.6;  // (the same travel placeNub draws, for any shape)
             CGFloat dx = (p.x - c.x) / travel, dy = (p.y - c.y) / travel;
             const CGFloat len = std::hypot(dx, dy);
             if (len > 1) {
@@ -1327,7 +1335,7 @@ jobs:
                 const Button& b = [self curLayout][t.button];
                 if (!b.latch) {
                   [self fire:b.bind down:false];
-                  _held[t.button] = 0;
+                  if (size_t(t.button) < _held.size()) _held[t.button] = 0;
                   [self paint:t.button pressed:NO];
                 }
               } else if (t.left) {
@@ -1876,7 +1884,6 @@ jobs:
             Number(sig);
             Raw("\n");
             Backtrace();
-            // (The marker stays: the next run keeps this log as crash.log.)
             // On to what was there before us (the default ends the process), as if we had not been here.
             struct sigaction prev;
             memset(&prev, 0, sizeof prev);  // (SIG_DFL)
