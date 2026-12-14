@@ -965,6 +965,8 @@ jobs:
             cell.textLabel.text = @(c.name);
             cell.textLabel.textColor = UIColor.whiteColor;
             cell.backgroundColor = [UIColor colorWithWhite:0.12 alpha:1];
+            cell.layer.cornerRadius = 0;
+            cell.layer.masksToBounds = NO;
             const Bind cur = self.current;
             cell.accessoryType = (cur.kind == self.kind && cur.code == c.code) ? UITableViewCellAccessoryCheckmark : UITableViewCellAccessoryNone;
             cell.tintColor = UIColor.systemOrangeColor;
@@ -1181,7 +1183,8 @@ jobs:
             const CGPoint c = [self placeOf:b];
             UIView* v = _buttons[i];
             v.frame = CGRectMake(c.x - hw, c.y - hh, 2 * hw, 2 * hh);
-            v.layer.cornerRadius = b.shape == kCircle ? hw : std::min(hw, hh) * 0.35;
+            v.layer.cornerRadius = b.shape == kCircle ? hw : 0;
+            v.layer.masksToBounds = NO;
             UILabel* l = _labels[i];
             l.frame = v.bounds;
             l.font = [UIFont systemFontOfSize:std::clamp<CGFloat>(std::min<CGFloat>(hw, hh) * 0.42, 11, 24) weight:UIFontWeightSemibold];
@@ -1458,7 +1461,8 @@ jobs:
             [b setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
             b.titleLabel.font = [UIFont systemFontOfSize:15 weight:UIFontWeightSemibold];
             b.backgroundColor = [UIColor colorWithWhite:0.14 alpha:1];  // (solid: nothing to blend, no outline to draw)
-            b.layer.cornerRadius = 8;
+            b.layer.cornerRadius = 0;
+            b.layer.masksToBounds = NO;
             b.tag = tag;
             [b addTarget:self action:@selector(chipTapped:) forControlEvents:UIControlEventTouchUpInside];
             [self addSubview:b];
@@ -1477,7 +1481,8 @@ jobs:
             _info.textAlignment = NSTextAlignmentCenter;
             _info.font = [UIFont systemFontOfSize:15 weight:UIFontWeightMedium];
             _info.backgroundColor = [UIColor colorWithWhite:0.14 alpha:1];
-            _info.layer.cornerRadius = 8;
+            _info.layer.cornerRadius = 0;
+            _info.layer.masksToBounds = NO;
             _info.userInteractionEnabled = NO;
             [self addSubview:_info];
             [self updateEditUI];
@@ -1654,6 +1659,8 @@ jobs:
             const Bind cur = [self curLayout][_sel].bind;
             _picker = [UIView new];
             _picker.backgroundColor = [UIColor colorWithWhite:0.08 alpha:1];
+            _picker.layer.cornerRadius = 0;
+            _picker.layer.masksToBounds = NO;
             // (Square and solid: no rounded mask to draw through.)
             // Only what the layout's device has: gamepad buttons (Xbox 360), or keys and mouse buttons (the
             // input bridge). The picker never offers the other kind.
@@ -1676,6 +1683,13 @@ jobs:
             _pickTable.dataSource = _pickList;
             _pickTable.delegate = _pickList;
             _pickTable.backgroundColor = UIColor.clearColor;
+            _pickTable.separatorStyle = UITableViewCellSeparatorStyleNone;
+            _pickTable.layer.cornerRadius = 0;
+            _pickTable.layer.masksToBounds = NO;
+            _kindSeg.backgroundColor = [UIColor colorWithWhite:0.14 alpha:1];
+            _kindSeg.selectedSegmentTintColor = [UIColor colorWithWhite:0.24 alpha:1];
+            _kindSeg.layer.cornerRadius = 0;
+            _kindSeg.layer.masksToBounds = NO;
             [_picker addSubview:_kindSeg];
             [_picker addSubview:_pickTable];
             [self addSubview:_picker];
@@ -1774,9 +1788,9 @@ jobs:
               self.readout = [UILabel new];
               self.readout.numberOfLines = 0;
               self.readout.userInteractionEnabled = NO;
-              self.readout.backgroundColor = [UIColor colorWithWhite:0 alpha:0.5];
-              self.readout.layer.cornerRadius = 6;
-              self.readout.layer.masksToBounds = YES;
+              self.readout.backgroundColor = [UIColor colorWithWhite:0 alpha:1];
+              self.readout.layer.cornerRadius = 0;
+              self.readout.layer.masksToBounds = NO;
               self.readout.font = [UIFont monospacedDigitSystemFontOfSize:g_s.font weight:UIFontWeightSemibold];
               if (g_s.status) UIDevice.currentDevice.batteryMonitoringEnabled = YES;
             }
@@ -1926,9 +1940,13 @@ jobs:
           inline void (*g_prevException)(NSException*) = nullptr;
           inline struct sigaction g_prevAction[32];  // what each signal we take had before us
 
-          inline bool Enabled() {
+          inline void RegisterCrashLogDefault() {
             NSUserDefaults* d = NSUserDefaults.standardUserDefaults;
-            return [d objectForKey:kCrashLogsKey] == nil || [d boolForKey:kCrashLogsKey];
+            [d registerDefaults:@{ kCrashLogsKey : @YES }];
+          }
+          inline bool Enabled() {
+            RegisterCrashLogDefault();
+            return [NSUserDefaults.standardUserDefaults boolForKey:kCrashLogsKey];
           }
           inline bool Writing() { return g_fd >= 0; }
           inline const char* Dir() { return g_dir; }
@@ -2368,7 +2386,7 @@ jobs:
           - (void)viewDidLoad {
             [super viewDidLoad];
             self.view.backgroundColor = [UIColor colorWithWhite:0.05 alpha:1];
-            _table = [[UITableView alloc] initWithFrame:self.view.bounds style:UITableViewStyleInsetGrouped];
+            _table = [[UITableView alloc] initWithFrame:self.view.bounds style:UITableViewStylePlain];
             _table.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
             _table.dataSource = self;
             _table.backgroundColor = UIColor.clearColor;
@@ -2377,9 +2395,16 @@ jobs:
             title.text = self.groupTitle;
             title.font = [UIFont preferredFontForTextStyle:UIFontTextStyleTitle2];
             title.textColor = UIColor.whiteColor;
+            title.backgroundColor = [UIColor colorWithWhite:0.14 alpha:1];
+            title.layer.cornerRadius = 0;
+            title.layer.masksToBounds = NO;
             [header addSubview:title];
             UIButton* done = [UIButton buttonWithType:UIButtonTypeSystem];
             [done setTitle:@"Done" forState:UIControlStateNormal];
+            [done setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
+            done.backgroundColor = [UIColor colorWithWhite:0.14 alpha:1];
+            done.layer.cornerRadius = 0;
+            done.layer.masksToBounds = NO;
             done.frame = CGRectMake(0, 8, 80, 40);
             done.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin;
             [done addTarget:self action:@selector(close) forControlEvents:UIControlEventTouchUpInside];
@@ -2411,6 +2436,10 @@ jobs:
             seg.selectedSegmentIndex = std::clamp<NSInteger>([NSUserDefaults.standardUserDefaults integerForKey:row[1]], 0, NSInteger(items.count) - 1);
             seg.accessibilityIdentifier = row[1];
             [seg addTarget:self action:@selector(changed:) forControlEvents:UIControlEventValueChanged];
+            seg.backgroundColor = [UIColor colorWithWhite:0.14 alpha:1];
+            seg.selectedSegmentTintColor = [UIColor colorWithWhite:0.24 alpha:1];
+            seg.layer.cornerRadius = 0;
+            seg.layer.masksToBounds = NO;
             [seg sizeToFit];
             cell.accessoryView = seg;
             return cell;
@@ -2426,6 +2455,15 @@ jobs:
           open(p,'w').write(s)
           IB_PY_END
           python3 -I "$RUNNER_TEMP/patch_launcher.py" src/launcher_ios.mm
+          grep -q '@{ kCrashLogsKey : @YES }' src/crash_log.h
+          grep -q 'if (!Enabled()) return;' src/crash_log.h
+          grep -q 'No dimming of the screen while editing' src/touch_ios.mm
+          grep -q 'UITableViewStylePlain' src/launcher_ios.mm
+          grep -q 'cell.textLabel.text = @"Write crash logs"' src/launcher_ios.mm
+          grep -q '@"Keyboard + mouse"' src/touch_options.h
+          grep -q '@"Xbox 360"' src/touch_options.h
+          ! grep -q '@"Input bridge"' src/touch_options.h
+          ! grep -q '@"Classic"' src/touch_options.h
           git status --short
           echo "input bridge: installed"
 
