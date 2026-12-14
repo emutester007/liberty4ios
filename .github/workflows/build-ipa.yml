@@ -545,6 +545,19 @@ jobs:
             return std::max(16.f, r / 2048.f * std::min(w, h) * scale);
           }
 
+          // Whether two layouts show the very same buttons: then switching from one to the other has
+          // nothing to change.
+          inline bool SameLayout(const Layout& a, const Layout& b) {
+            if (a.size() != b.size()) return false;
+            for (size_t i = 0; i < a.size(); i++) {
+              const Button &p = a[i], &q = b[i];
+              if (p.label != q.label || p.x != q.x || p.y != q.y || p.r != q.r || !(p.bind == q.bind) || p.latch != q.latch ||
+                  p.main != q.main || p.shape != q.shape || p.color != q.color)
+                return false;
+            }
+            return true;
+          }
+
           // The size setting as it is used on a screen. A gamepad layout is wide: on a screen that is not
           // (a tablet, a small phone) it would crowd, so there the buttons shrink to what the width allows.
           inline float SizeScale(bool pad, float w, float h, float size) {
@@ -968,6 +981,7 @@ jobs:
           // The overlay takes as little of the game's time as it can: while no finger is on the screen it
           // looks at things ten times a second, and only while one is (or the editor is open) sixty.
           static void TouchSetBusy(bool busy);
+          static CFTimeInterval g_busyAt = 0;  // the last time a finger was down
 
           @interface GtaivTouchView : UIView
           - (void)tick;
@@ -979,6 +993,7 @@ jobs:
               int button = -1;  // index in the layout; else the stick (left) or the camera (right)
               bool left = false;    // keyboard + mouse's stick under the finger
               bool analog = false;  // on an on-screen analog stick (a button of the layout)
+              bool dead = false;    // its button went away under the finger (the layout changed): it does nothing now
               CGPoint start{}, at{}, last{}, grab{};
             };
             std::unordered_map<void*, Track> _tracks;
@@ -1127,17 +1142,10 @@ jobs:
             _defl.assign([self curLayout].size(), CGPointMake(0, 0));
             for (const Button& b : [self curLayout]) {
               UIView* v = [self circle:b.main];
-              const CGFloat r = [self radiusOf:b];
-              float hw, hh;
-              HalfSize(b.shape, float(r), &hw, &hh);
-              const CGPoint c = [self placeOf:b];
-              v.frame = CGRectMake(c.x - hw, c.y - hh, 2 * hw, 2 * hh);
-              v.layer.cornerRadius = b.shape == kCircle ? hw : std::min(hw, hh) * 0.35;
-              UILabel* l = [[UILabel alloc] initWithFrame:v.bounds];
+              UILabel* l = [UILabel new];
               l.numberOfLines = 3;
               l.textAlignment = NSTextAlignmentCenter;
               l.textColor = (b.color == 0xF5B800) ? UIColor.blackColor : UIColor.whiteColor;  // (dark words on the yellow)
-              l.font = [UIFont systemFontOfSize:std::clamp<CGFloat>(std::min<CGFloat>(hw, hh) * 0.42, 11, 24) weight:UIFontWeightSemibold];
               l.adjustsFontSizeToFitWidth = YES;
               l.minimumScaleFactor = 0.5;
               // (Drawn at full strength: the circle's alpha is the button's, not the words'.)
@@ -1146,10 +1154,7 @@ jobs:
                 l.text = @"";
                 UIView* nub = [UIView new];
                 nub.userInteractionEnabled = NO;
-                nub.bounds = CGRectMake(0, 0, hw * 0.8, hw * 0.8);
-                nub.layer.cornerRadius = hw * 0.4;
                 nub.backgroundColor = [UIColor colorWithWhite:0.75 alpha:1];
-                nub.center = CGPointMake(hw, hh);
                 [v addSubview:nub];
                 [_nubs addObject:nub];
               } else {
@@ -1159,8 +1164,33 @@ jobs:
               [_buttons addObject:v];
               [_labels addObject:l];
             }
-            for (size_t i = 0; i < _buttons.count; i++) [self styleButton:int(i)];
+            for (size_t i = 0; i < _buttons.count; i++) {
+              [self place:int(i)];
+              [self styleButton:int(i)];
+            }
             [self layoutEditUI];
+          }
+
+          // Where a button is and how big, its words and its thumb with it. Alone, so that the editor can
+          // change one button without building them all again.
+          - (void)place:(int)i {
+            if (i < 0 || i >= int(_buttons.count) || i >= int([self curLayout].size()) || i >= int(_labels.count)) return;
+            const Button& b = [self curLayout][i];
+            float hw, hh;
+            HalfSize(b.shape, float([self radiusOf:b]), &hw, &hh);
+            const CGPoint c = [self placeOf:b];
+            UIView* v = _buttons[i];
+            v.frame = CGRectMake(c.x - hw, c.y - hh, 2 * hw, 2 * hh);
+            v.layer.cornerRadius = b.shape == kCircle ? hw : std::min(hw, hh) * 0.35;
+            UILabel* l = _labels[i];
+            l.frame = v.bounds;
+            l.font = [UIFont systemFontOfSize:std::clamp<CGFloat>(std::min<CGFloat>(hw, hh) * 0.42, 11, 24) weight:UIFontWeightSemibold];
+            if (i < int(_nubs.count) && [_nubs[i] isKindOfClass:UIView.class]) {
+              UIView* nub = _nubs[i];
+              nub.bounds = CGRectMake(0, 0, hw * 0.8, hw * 0.8);
+              nub.layer.cornerRadius = hw * 0.4;
+              [self placeNub:i];
+            }
           }
 
           // ---- Touches
@@ -1179,13 +1209,15 @@ jobs:
               t.start = t.at = t.last = p;
               t.button = HitTest([self curLayout], float(p.x), float(p.y), float(size.width), float(size.height), [self scale]);
               if (_edit) {
+                const int before = _sel;
                 _sel = t.button;
                 if (t.button >= 0) {
                   const CGPoint c = [self placeOf:[self curLayout][t.button]];
                   t.grab = CGPointMake(c.x - p.x, c.y - p.y);
                 }
                 _tracks[(__bridge void*)touch] = t;
-                for (size_t i = 0; i < _buttons.count; i++) [self styleButton:int(i)];
+                [self styleButton:before];  // (only the two whose outline changes)
+                [self styleButton:_sel];
                 [self updateEditUI];
                 continue;
               }
@@ -1356,17 +1388,59 @@ jobs:
           - (void)touchesEnded:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)event { [self end:touches]; }
           - (void)touchesCancelled:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)event { [self end:touches]; }
 
+          // The layout changes (on foot, in a car, a menu) while fingers are down: the buttons are built again
+          // and what they held is let go, but the finger on the stick and the fingers that look around go on.
+          // A finger that was on a button that is gone does nothing until it lifts.
+          - (void)switchTo:(int)ctx {
+            auto kept = _tracks;  // (showLayout forgets them)
+            [self showLayout:ctx];
+            _tracks = kept;
+            for (auto& [key, t] : _tracks) {
+              if (t.left) {
+                [self applyLeft:t];
+              } else if (t.button >= 0 || t.analog) {
+                t.button = -1;
+                t.analog = false;
+                t.dead = true;
+              }
+            }
+          }
+
+          // The stick under the finger of the left half, as far as the finger has gone.
+          - (void)applyLeft:(const Track&)t {
+            const CGFloat R = g_s.stick;
+            CGFloat dx = t.at.x - t.start.x, dy = t.at.y - t.start.y;
+            const CGFloat len = std::hypot(dx, dy);
+            if (len > R) {
+              dx *= R / len;
+              dy *= R / len;
+            }
+            _ring.frame = CGRectMake(t.start.x - R, t.start.y - R, 2 * R, 2 * R);
+            _ring.layer.cornerRadius = R;
+            _knob.bounds = CGRectMake(0, 0, R * 0.72, R * 0.72);
+            _knob.layer.cornerRadius = R * 0.36;
+            _knob.center = CGPointMake(t.start.x + dx, t.start.y + dy);
+            _ring.hidden = _knob.hidden = NO;
+            [self moveStickX:dx / R y:dy / R];
+          }
+
           // Each frame: the right layout for the moment, and, in keyboard + mouse, the camera: the distance
           // the swipes went since the last frame, as mouse motion.
           - (void)tick {
             const int want = _edit ? _editCtx : g_context.load();
-            if (want != _ctx || !CGSizeEqualToSize(_laidOutFor, self.bounds.size)) [self showLayout:want];
+            const BOOL resized = !CGSizeEqualToSize(_laidOutFor, self.bounds.size);
+            if (want != _ctx || resized) {
+              const int to = std::clamp(want, 0, int(kContextCount) - 1);
+              if (_ctx >= 0 && !_edit && !resized && SameLayout(_layouts.ctx[to], [self curLayout])) _ctx = want;  // (the same buttons: nothing to build, no finger to let go of)
+              else if (_ctx >= 0 && !_edit && !resized) [self switchTo:want];
+              else [self showLayout:want];
+            }
             if (_edit) return;
             // The camera, from the swipes: the mouse, in keyboard + mouse. (Xbox 360 has its right stick.)
             if (g_s.pad || _ctx == kMenu) return;
             CGFloat dx = 0, dy = 0;
             for (auto& [key, t] : _tracks) {
-              if (t.button >= 0 || t.left) continue;
+              if (t.button >= 0 || t.left || t.dead) continue;
               dx += t.at.x - t.last.x;
               dy += t.at.y - t.last.y;
               t.last = t.at;
@@ -1383,10 +1457,8 @@ jobs:
             [b setTitle:title forState:UIControlStateNormal];
             [b setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
             b.titleLabel.font = [UIFont systemFontOfSize:15 weight:UIFontWeightSemibold];
-            b.backgroundColor = [UIColor colorWithWhite:0.1 alpha:0.9];
-            b.layer.cornerRadius = 10;
-            b.layer.borderWidth = 1;
-            b.layer.borderColor = [UIColor colorWithWhite:1 alpha:0.5].CGColor;
+            b.backgroundColor = [UIColor colorWithWhite:0.14 alpha:1];  // (solid: nothing to blend, no outline to draw)
+            b.layer.cornerRadius = 8;
             b.tag = tag;
             [b addTarget:self action:@selector(chipTapped:) forControlEvents:UIControlEventTouchUpInside];
             [self addSubview:b];
@@ -1403,10 +1475,9 @@ jobs:
             _info = [UILabel new];
             _info.textColor = UIColor.whiteColor;
             _info.textAlignment = NSTextAlignmentCenter;
-            _info.font = [UIFont systemFontOfSize:14 weight:UIFontWeightMedium];
-            _info.backgroundColor = [UIColor colorWithWhite:0.1 alpha:0.8];
+            _info.font = [UIFont systemFontOfSize:15 weight:UIFontWeightMedium];
+            _info.backgroundColor = [UIColor colorWithWhite:0.14 alpha:1];
             _info.layer.cornerRadius = 8;
-            _info.layer.masksToBounds = YES;
             _info.userInteractionEnabled = NO;
             [self addSubview:_info];
             [self updateEditUI];
@@ -1419,13 +1490,13 @@ jobs:
           - (void)placeRow:(NSArray<UIButton*>*)row y:(CGFloat)y {
             CGFloat total = 6 * (row.count - 1);
             for (UIButton* b in row) {
-              const CGSize s = [b sizeThatFits:CGSizeMake(300, 36)];
-              b.frame = CGRectMake(0, 0, std::max<CGFloat>(s.width + 24, 44), 36);
+              const CGSize s = [b sizeThatFits:CGSizeMake(300, 40)];
+              b.frame = CGRectMake(0, 0, std::max<CGFloat>(s.width + 24, 48), 40);
               total += b.frame.size.width;
             }
             CGFloat x = (self.bounds.size.width - total) / 2;
             for (UIButton* b in row) {
-              b.frame = CGRectMake(x, y, b.frame.size.width, 36);
+              b.frame = CGRectMake(x, y, b.frame.size.width, 40);
               x += b.frame.size.width + 6;
             }
           }
@@ -1433,10 +1504,10 @@ jobs:
           - (void)layoutEditUI {
             if (!_pencil) return;
             const CGFloat top = [self topInset] + 6;
-            _pencil.frame = CGRectMake((self.bounds.size.width - 44) / 2, top, 44, 36);
+            _pencil.frame = CGRectMake((self.bounds.size.width - 48) / 2, top, 48, 40);
             [self placeRow:_row1 y:top];
-            [self placeRow:_row2 y:top + 42];
-            _info.frame = CGRectMake((self.bounds.size.width - 360) / 2, top + 84, 360, 28);
+            [self placeRow:_row2 y:top + 46];
+            _info.frame = CGRectMake((self.bounds.size.width - 380) / 2, top + 92, 380, 30);
             if (_picker) {
               const CGSize s = self.bounds.size;
               const CGFloat w = std::min<CGFloat>(420, s.width - 40), h = std::min<CGFloat>(380, s.height - 40);
@@ -1462,14 +1533,21 @@ jobs:
               [_row2[4] setTitle:@(kShapeNames[b.shape]) forState:UIControlStateNormal];
               _info.text = [NSString stringWithFormat:@"%@ → %@", Str(b.label), Str(BindName(b.bind))];
             } else {
-              _info.text = @"Drag a button, or tap one to change it";
+              _info.text = @"Drag a button to move it. Tap one to change it.";
             }
             [self layoutEditUI];
-            self.backgroundColor = _edit ? [UIColor colorWithWhite:0 alpha:0.25] : UIColor.clearColor;
+            // (No dimming of the screen while editing: a layer over the whole picture is work every frame.)
           }
 
           - (void)save {
+            [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(save) object:nil];
             SaveLayouts(&_layouts);
+          }
+
+          // Taps on - and + come one after the other: the layout is written once, a moment after the last.
+          - (void)saveSoon {
+            [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(save) object:nil];
+            [self performSelector:@selector(save) withObject:nil afterDelay:1.0];
           }
 
           - (void)disarmReset {
@@ -1536,23 +1614,23 @@ jobs:
                 if (has) {
                   Button& b = [self curLayout][_sel];
                   b.r = std::clamp(b.r + (sender.tag == 8 ? 15.f : -15.f), kMinR, kMaxR);
-                  _ctx = -1;
-                  [self save];
+                  [self place:_sel];
+                  [self saveSoon];
                 }
                 break;
               case 9:
                 if (has && !AnalogOf([self curLayout][_sel].bind)) {
                   Button& b = [self curLayout][_sel];
                   b.latch = !b.latch;
-                  [self save];
+                  [self saveSoon];
                 }
                 break;
               case 11:  // the next shape
                 if (has) {
                   Button& b = [self curLayout][_sel];
                   b.shape = (b.shape + 1) % kShapeCount;
-                  _ctx = -1;
-                  [self save];
+                  [self place:_sel];
+                  [self saveSoon];
                 }
                 break;
               case 10:
@@ -1575,9 +1653,8 @@ jobs:
             [self closePicker];
             const Bind cur = [self curLayout][_sel].bind;
             _picker = [UIView new];
-            _picker.backgroundColor = [UIColor colorWithWhite:0.08 alpha:0.97];
-            _picker.layer.cornerRadius = 14;
-            _picker.layer.masksToBounds = YES;
+            _picker.backgroundColor = [UIColor colorWithWhite:0.08 alpha:1];
+            // (Square and solid: no rounded mask to draw through.)
             // Only what the layout's device has: gamepad buttons (Xbox 360), or keys and mouse buttons (the
             // input bridge). The picker never offers the other kind.
             _kinds = g_s.pad ? std::vector<int>{kPad} : std::vector<int>{kKey, kMouse};
@@ -1758,7 +1835,14 @@ jobs:
             self.view.hidden = real;
             if (!real) {
               [self.view tick];
-              TouchSetBusy([self.view busy]);
+              // (Back to the slow rate only a second after the last finger: the rate is not changed with every tap.)
+              const CFTimeInterval now = CACurrentMediaTime();
+              if ([self.view busy]) {
+                g_busyAt = now;
+                TouchSetBusy(true);
+              } else if (now - g_busyAt > 1.0) {
+                TouchSetBusy(false);
+              }
             }
           }
 
