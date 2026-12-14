@@ -2051,13 +2051,13 @@ jobs:
               return @"Keyboard + mouse: the game sees a keyboard and a mouse only, and the buttons are keys and mouse buttons. "
                      @"Xbox 360: the game sees an Xbox 360 gamepad only, and the buttons are gamepad buttons. Never both. "
                      @"In game, tap the gear at the top of the screen to move, resize, reshape, add and re-bind buttons "
-                     @"(only of the layout you chose). Changes apply on the next start. A layout can be exported to a file and imported back (also from the clipboard).";
+                     @"(only of the layout you chose). Changes apply on the next start. Layout profiles: export the edited layout of a style to a file, or import one (from a file or the clipboard).";
             if (s == kDiagSection)
               return @"If the game crashes or is closed by the system, open the app again and share the last crash log "
                      @"(the log of the run before, kept when that run did not end the normal way). "
                      @"The session log is this run so far.";
             // An episode\'s folder the game will not take,''')
-          rep('    case kFixesSection: return ShownFixCount();\n','    case kTouchSection: return TouchGroups().count + 5;  // its groups, export (2), import (2), a reset\n    case kDiagSection: return 3;  // share the last crash log, share this run log, delete\n    case kFixesSection: return ShownFixCount();\n')
+          rep('    case kFixesSection: return ShownFixCount();\n','    case kTouchSection: return TouchGroups().count + 2;  // its groups, the layout profiles, a reset\n    case kDiagSection: return 3;  // share the last crash log, share this run log, delete\n    case kFixesSection: return ShownFixCount();\n')
           rep('  NSString* key;\n  if (ip.section == kGame ||','''  if (ip.section == kDiagSection) {
               static NSString* const kDiagTitles[] = {@"Share the last crash log", @"Share this run's log", @"Delete the logs"};
               cell.textLabel.text = kDiagTitles[std::clamp<NSInteger>(ip.row, 0, 2)];
@@ -2068,9 +2068,9 @@ jobs:
             if (ip.section == kTouchSection) {
               const NSInteger extra = ip.row - NSInteger(TouchGroups().count);
               if (extra >= 0) {
-                static NSString* const kTitles[] = {@"Export Keyboard + mouse layout", @"Export Xbox 360 layout", @"Import a layout from a file", @"Import a layout from the clipboard", @"Reset edited touch layouts"};
-                cell.textLabel.text = kTitles[std::clamp<NSInteger>(extra, 0, 4)];
-                if (extra == 4) cell.textLabel.textColor = UIColor.systemRedColor;
+                static NSString* const kTitles[] = {@"Layout profiles", @"Reset edited touch layouts"};
+                cell.textLabel.text = kTitles[std::clamp<NSInteger>(extra, 0, 1)];
+                if (extra == 1) cell.textLabel.textColor = UIColor.systemRedColor;
               } else {
                 cell.textLabel.text = TouchGroups()[ip.row][0];
                 cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
@@ -2094,13 +2094,9 @@ jobs:
             if (ip.section == kTouchSection) {
               const NSInteger extra = ip.row - NSInteger(TouchGroups().count);
               UIView* anchor = [table cellForRowAtIndexPath:ip] ?: self.view;
-              if (extra == 0 || extra == 1) {
-                LpmExportProfile(self, extra == 0, anchor);
-              } else if (extra == 2) {
-                LpmPickProfile(self);
-              } else if (extra == 3) {
-                LpmImportProfile(self, UIPasteboard.generalPasteboard.string ?: @"", anchor);
-              } else if (extra == 4) {
+              if (extra == 0) {
+                LpmProfileMenu(self, anchor);
+              } else if (extra == 1) {
                 [_d removeObjectForKey:kTouchLayoutDataKey];
                 [_d removeObjectForKey:kTouchLayoutDataKmKey];
               } else {
@@ -2163,17 +2159,19 @@ jobs:
           }
 
           // Checks the text (not the game's own reading of it, which happens on the next start and falls back to
-          // the default layout for anything it cannot use) and stores it for the device its first lines name.
-          static void LpmImportProfile(UIViewController* vc, NSString* text, UIView* anchor) {
+          // the default layout for anything it cannot use) and stores it as the layout of the style asked for: a
+          // profile of the other style is refused, so that it never replaces the wrong layout.
+          static void LpmImportProfile(UIViewController* vc, NSString* text, BOOL km, UIView* anchor) {
             text = [text stringByReplacingOccurrencesOfString:@"\\r\\n" withString:@"\\n"];
             NSArray<NSString*>* lines = [text componentsSeparatedByString:@"\\n"];
             NSString* why = nil;
-            BOOL km = YES;
+            BOOL fileKm = YES;
             NSMutableArray<NSString*>* body = [NSMutableArray array];
             if (text.length > 200000 || lines.count < 6 || ![lines[0] isEqualToString:kLpmProfileHead]) why = @"This is not a layout profile of this app.";
-            else if ([lines[1] isEqualToString:@"mode=km"]) km = YES;
-            else if ([lines[1] isEqualToString:@"mode=xbox"]) km = NO;
+            else if ([lines[1] isEqualToString:@"mode=km"]) fileKm = YES;
+            else if ([lines[1] isEqualToString:@"mode=xbox"]) fileKm = NO;
             else why = @"The profile does not say which layout it is for.";
+            if (!why && fileKm != km) why = [NSString stringWithFormat:@"This profile is for %@, not for %@.", LpmModeName(fileKm), LpmModeName(km)];
             if (!why) {
               int contexts = 0;
               for (NSUInteger i = 2; i < lines.count && !why; i++) {
@@ -2201,6 +2199,7 @@ jobs:
 
           @interface LpmProfilePicker : NSObject <UIDocumentPickerDelegate>
           @property(weak) UIViewController* host;
+          @property BOOL km;
           @end
           @implementation LpmProfilePicker
           - (void)documentPicker:(UIDocumentPickerViewController*)c didPickDocumentsAtURLs:(NSArray<NSURL*>*)urls {
@@ -2209,21 +2208,64 @@ jobs:
             NSString* text = url ? [NSString stringWithContentsOfURL:url encoding:NSUTF8StringEncoding error:nil] : nil;
             if (scoped) [url stopAccessingSecurityScopedResource];
             UIViewController* vc = self.host;
-            if (vc) LpmImportProfile(vc, text ?: @"", vc.view);
+            if (vc) LpmImportProfile(vc, text ?: @"", self.km, vc.view);
           }
           @end
 
           static LpmProfilePicker* g_profilePicker = nil;
 
-          static void LpmPickProfile(UIViewController* vc) {
+          static void LpmPickProfile(UIViewController* vc, BOOL km) {
             g_profilePicker = [LpmProfilePicker new];
             g_profilePicker.host = vc;
+            g_profilePicker.km = km;
           #pragma clang diagnostic push
           #pragma clang diagnostic ignored "-Wdeprecated-declarations"
             UIDocumentPickerViewController* picker = [[UIDocumentPickerViewController alloc] initWithDocumentTypes:@[ @"public.plain-text", @"public.text" ] inMode:UIDocumentPickerModeImport];
           #pragma clang diagnostic pop
             picker.delegate = g_profilePicker;
             [vc presentViewController:picker animated:YES completion:nil];
+          }
+
+          // Where a sheet points on an iPad.
+          static void LpmPointAt(UIAlertController* a, UIView* anchor) {
+            a.popoverPresentationController.sourceView = anchor;
+            a.popoverPresentationController.sourceRect = anchor.bounds;
+          }
+
+          // Import, for one style: from a file or from the clipboard.
+          static void LpmImportMenu(UIViewController* vc, BOOL km, UIView* anchor) {
+            UIAlertController* a = [UIAlertController alertControllerWithTitle:[NSString stringWithFormat:@"Import %@ layout", LpmModeName(km)]
+                                                                       message:@"The layout of this style is replaced by the profile."
+                                                                preferredStyle:UIAlertControllerStyleActionSheet];
+            [a addAction:[UIAlertAction actionWithTitle:@"From a file" style:UIAlertActionStyleDefault handler:^(UIAlertAction* action) {
+              LpmPickProfile(vc, km);
+            }]];
+            [a addAction:[UIAlertAction actionWithTitle:@"From the clipboard" style:UIAlertActionStyleDefault handler:^(UIAlertAction* action) {
+              LpmImportProfile(vc, UIPasteboard.generalPasteboard.string ?: @"", km, anchor);
+            }]];
+            [a addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+            LpmPointAt(a, anchor);
+            [vc presentViewController:a animated:YES completion:nil];
+          }
+
+          // The one row, "Layout profiles": what can be done with the layout of each control style.
+          static void LpmProfileMenu(UIViewController* vc, UIView* anchor) {
+            UIAlertController* a = [UIAlertController alertControllerWithTitle:@"Layout profiles"
+                                                                       message:@"Export the edited layout of a control style to a file, or import one."
+                                                                preferredStyle:UIAlertControllerStyleActionSheet];
+            for (int style = 0; style < 2; style++) {
+              const BOOL km = style == 0;
+              NSString* name = LpmModeName(km);
+              [a addAction:[UIAlertAction actionWithTitle:[NSString stringWithFormat:@"%@: export", name] style:UIAlertActionStyleDefault handler:^(UIAlertAction* action) {
+                LpmExportProfile(vc, km, anchor);
+              }]];
+              [a addAction:[UIAlertAction actionWithTitle:[NSString stringWithFormat:@"%@: import", name] style:UIAlertActionStyleDefault handler:^(UIAlertAction* action) {
+                LpmImportMenu(vc, km, anchor);
+              }]];
+            }
+            [a addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+            LpmPointAt(a, anchor);
+            [vc presentViewController:a animated:YES completion:nil];
           }
 
           // One group of the touch settings, as a sheet of its own: a row for each setting, its choices
