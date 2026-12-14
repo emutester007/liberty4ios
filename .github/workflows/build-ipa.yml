@@ -226,7 +226,7 @@ jobs:
             constexpr int K = kKey, M = kMouse;
             Layouts l;
             l.ctx[kOnFoot] = {Def("Fire", 2430, 520, 135, M, SDL_BUTTON_LEFT, true),  Def("Aim", 2150, 330, 115, M, SDL_BUTTON_RIGHT, true),
-                              Def("Run", 2470, 240, 115, K, SDL_SCANCODE_SPACE, false), Def("Jump", 2130, 640, 95, K, SDL_SCANCODE_LSHIFT, false),
+                              Def("Run", 2470, 240, 115, K, SDL_SCANCODE_LSHIFT, false), Def("Jump", 2130, 640, 95, K, SDL_SCANCODE_SPACE, false),
                               Def("Enter", 2360, 800, 95, K, Kc('F'), false),         Def("Cover", 2600, 790, 85, K, Kc('Q'), false),
                               Def("Reload", 1890, 470, 85, K, Kc('R'), false),        Def("Crouch", 1880, 240, 75, K, Kc('C'), false),
                               Def("Weapon", 1640, 150, 70, M, kWheelUp, false),       Def("Phone", 2600, 1720, 70, K, SDL_SCANCODE_UP, false),
@@ -534,6 +534,68 @@ jobs:
            private:
             std::map<int, int> n_;
           };
+
+          // ---- Who holds what ------------------------------------------------------
+
+          // What a finger on the screen is for.
+          struct Finger {
+            int button = -1;      // the layout's button under it (an analog stick too); -1: none
+            bool analog = false;  // it owns that analog stick
+            bool left = false;    // it owns keyboard + mouse's stick under the finger
+          };
+
+          // What a new finger becomes, given the fingers that are down. A stick has one owner: the first
+          // finger on it. A finger that comes later on the same on-screen stick does nothing; a later
+          // finger on the left half (keyboard + mouse) is a swipe for the camera, not a second stick. So a
+          // finger lifted that is not the owner never lets go of anything the owner holds.
+          inline Finger ClaimFinger(const std::vector<Finger>& down, int button, bool analogButton, bool inLeftHalf, bool pad) {
+            Finger f;
+            if (button >= 0) {
+              if (analogButton) {
+                for (const Finger& d : down)
+                  if (d.analog && d.button == button) return f;
+                f.analog = true;
+              }
+              f.button = button;
+              return f;
+            }
+            if (!pad && inLeftHalf) {
+              for (const Finger& d : down)
+                if (d.left) return f;
+              f.left = true;
+            }
+            return f;
+          }
+
+          // What lifting a finger lets go of.
+          struct EndEffect {
+            int analogRelease = -1;     // the on-screen analog stick (its index) to centre
+            bool buttonUp = false;      // its button is let go (a latched one stays)
+            bool stickRelease = false;  // the keyboard + mouse stick's keys are let go
+          };
+
+          inline EndEffect EndOf(const Finger& f, bool latchButton) {
+            EndEffect e;
+            if (f.analog) e.analogRelease = f.button;
+            else if (f.button >= 0) e.buttonUp = !latchButton;
+            else if (f.left) e.stickRelease = true;
+            return e;
+          }
+
+          // A latched button's next state (the new state), or false for a place that is not there.
+          inline bool ToggleLatch(std::vector<char>& latched, int i) {
+            if (i < 0 || i >= int(latched.size())) return false;
+            latched[i] = !latched[i];
+            return latched[i];
+          }
+
+          // Everything let go at once (the app goes to the background, a call comes in, the view is gone or
+          // hidden, the editor opens): the presses on the bus are forgotten and returned for the caller to lift,
+          // and every latch is cleared with them, so what the screen shows is what the bus holds.
+          inline std::vector<Bind> ReleaseHeld(Bus& bus, std::vector<char>& latched) {
+            std::fill(latched.begin(), latched.end(), 0);
+            return bus.Drain();
+          }
 
           // ---- Sizes and hit tests ------------------------------------------------
 
@@ -980,6 +1042,7 @@ jobs:
             UIView* _knob;
             CGSize _laidOutFor;
             UIImpactFeedbackGenerator* _haptic;
+            NSArray* _observers;  // let everything go when the app is interrupted
 
             // Editing
             BOOL _edit;
@@ -1019,8 +1082,30 @@ jobs:
                 [_haptic prepare];
               }
               if (g_s.editButton) [self buildEditUI];
+              // The app leaves the screen (home, a call, the control centre, the app switcher): the fingers
+              // are gone without a touchesEnded, so nothing may stay pressed.
+              __weak GtaivTouchView* weak = self;
+              void (^drop)(NSNotification*) = ^(NSNotification*) { [weak releaseAll]; };
+              NSNotificationCenter* nc = NSNotificationCenter.defaultCenter;
+              _observers = @[ [nc addObserverForName:UIApplicationWillResignActiveNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:drop],
+                              [nc addObserverForName:UIApplicationDidEnterBackgroundNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:drop] ];
             }
             return self;
+          }
+
+          - (void)dealloc {
+            for (id o in _observers) [NSNotificationCenter.defaultCenter removeObserver:o];
+          }
+
+          // The view is taken off the screen or hidden (a real controller is plugged in): nothing stays held.
+          - (void)didMoveToWindow {
+            [super didMoveToWindow];
+            if (!self.window) [self releaseAll];
+          }
+
+          - (void)setHidden:(BOOL)hidden {
+            if (hidden) [self releaseAll];
+            [super setHidden:hidden];
           }
 
           - (UIView*)circle:(BOOL)main {
@@ -1077,6 +1162,7 @@ jobs:
           }
 
           - (void)releaseAll {
+            for (const Bind& b : ReleaseHeld(g_bus, _latched)) Raw(b, false);  // (the latches are cleared with the presses)
             LiftEverything();
             _dirs = Dirs();
             std::fill(_defl.begin(), _defl.end(), CGPointMake(0, 0));
@@ -1171,8 +1257,15 @@ jobs:
               }
               // The left half is a stick under the finger, and the rest a swipe for the mouse: the input
               // bridge only. The Xbox 360 layout has its own sticks, and nothing else answers to a touch.
-              t.left = !g_s.pad && t.button < 0 && p.x < size.width / 2;
-              t.analog = t.button >= 0 && AnalogOf([self curLayout][t.button].bind) != 0;
+              {
+                std::vector<Finger> down;
+                for (const auto& kv : _tracks) down.push_back({kv.second.button, kv.second.analog, kv.second.left});
+                const BOOL analogButton = t.button >= 0 && AnalogOf([self curLayout][t.button].bind) != 0;
+                const Finger f = ClaimFinger(down, t.button, analogButton, p.x < size.width / 2, g_s.pad);
+                t.button = f.button;
+                t.analog = f.analog;
+                t.left = f.left;
+              }
               _tracks[(__bridge void*)touch] = t;
               if (t.analog) {
                 if (_haptic) [_haptic impactOccurred];
@@ -1181,8 +1274,7 @@ jobs:
                 const Button& b = [self curLayout][t.button];
                 if (_haptic) [_haptic impactOccurred];
                 if (b.latch) {
-                  _latched[t.button] = !_latched[t.button];
-                  [self fire:b.bind down:_latched[t.button]];
+                  [self fire:b.bind down:ToggleLatch(_latched, t.button)];
                 } else {
                   [self fire:b.bind down:true];
                 }
@@ -1299,15 +1391,14 @@ jobs:
                 if (t.button >= 0) [self save];
                 continue;
               }
-              if (t.analog) {
-                [self releaseAnalog:t.button];
-              } else if (t.button >= 0 && t.button < int([self curLayout].size())) {
-                const Button& b = [self curLayout][t.button];
-                if (!b.latch) {
-                  [self fire:b.bind down:false];
-                  [self paint:t.button];  // (its finger is gone from the tracks already)
-                }
-              } else if (t.left) {
+              const BOOL known = t.button >= 0 && t.button < int([self curLayout].size());
+              const EndEffect e = EndOf({t.button, t.analog, t.left}, known && [self curLayout][t.button].latch);
+              if (e.analogRelease >= 0) {
+                [self releaseAnalog:e.analogRelease];
+              } else if (e.buttonUp && known) {
+                [self fire:[self curLayout][t.button].bind down:false];
+                [self paint:t.button];  // (its finger is gone from the tracks already)
+              } else if (e.stickRelease) {
                 _ring.hidden = _knob.hidden = YES;
                 [self moveStickX:0 y:0];
               }
