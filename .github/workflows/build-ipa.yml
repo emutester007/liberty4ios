@@ -29,7 +29,7 @@ on:
         description: "Upstream commit of Awis13/liberty-pro-max (default: the one the input bridge was checked against)"
         default: ea436ae404d9a4ea5cee10af29c562ba33b5a751
       input_bridge:
-        description: "Editable touch controls (Keyboard + mouse, or Xbox 360 gamepad), touch settings and crash logs; untick for the stock controls"
+        description: "Editable touch controls (Input bridge: keyboard + mouse; Classic: Xbox 360 gamepad), touch settings and crash logs; untick for the stock controls"
         type: boolean
         default: true
 
@@ -205,7 +205,7 @@ jobs:
             Layout ctx[kContextCount];
           };
 
-          constexpr float kMinR = 40, kMaxR = 400;
+          constexpr float kMinR = 40, kMaxR = 220;
 
           inline Button Def(const char* label, float x, float y, float r, int kind, int code, bool main) {
             Button b;
@@ -256,31 +256,28 @@ jobs:
             return b;
           }
 
-          // The Xbox 360 controller, laid out as the phone emulators do it, for two thumbs on a landscape
-          // screen: the triggers and bumpers along the top edge, Back and Start between them, the left stick
-          // low on the left with the d-pad beside it, the face buttons high on the right with the right
-          // stick beside them (so that the right thumb has room for both). A, B, X, Y keep the colours of the
-          // real pad. The same in all three contexts: a pad does not change with what the player is doing;
-          // each can be edited.
+          // The Xbox 360 controller as it is drawn on its own: the left and the right analog stick, the
+          // d-pad, LT RT LB RB, Back and Start, and A (green) B (red) X (blue) Y (yellow). The same in all
+          // three contexts: a pad does not change with what the player is doing; each can be edited.
           inline Layout XboxLayout() {
-            constexpr unsigned kGreen = 0x3CB043, kRed = 0xD7262A, kBlue = 0x1F6FD1, kYellow = 0xF5B800, kGrey = 0x333333;
+            constexpr unsigned kGreen = 0x3CB043, kRed = 0xD7262A, kBlue = 0x1F6FD1, kYellow = 0xF5B800;
             Layout l;
-            l.push_back(Pad("LT", 0.075f, 0.10f, 170, kLeftTrigger, kWide));
-            l.push_back(Pad("LB", 0.205f, 0.10f, 170, SDL_GAMEPAD_BUTTON_LEFT_SHOULDER, kWide));
-            l.push_back(Pad("RT", 0.925f, 0.10f, 170, kRightTrigger, kWide));
-            l.push_back(Pad("RB", 0.795f, 0.10f, 170, SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER, kWide));
-            l.push_back(Pad("Back", 0.44f, 0.09f, 120, SDL_GAMEPAD_BUTTON_BACK, kCircle));
-            l.push_back(Pad("Start", 0.56f, 0.09f, 120, SDL_GAMEPAD_BUTTON_START, kCircle));
-            l.push_back(Pad("L", 0.12f, 0.70f, 300, kLeftStick, kCircle, kGrey));
-            l.push_back(Pad("\xE2\x96\xB2", 0.31f, 0.575f, 125, SDL_GAMEPAD_BUTTON_DPAD_UP, kSquare));
-            l.push_back(Pad("\xE2\x96\xBC", 0.31f, 0.865f, 125, SDL_GAMEPAD_BUTTON_DPAD_DOWN, kSquare));
-            l.push_back(Pad("\xE2\x97\x80", 0.245f, 0.72f, 125, SDL_GAMEPAD_BUTTON_DPAD_LEFT, kSquare));
-            l.push_back(Pad("\xE2\x96\xB6", 0.375f, 0.72f, 125, SDL_GAMEPAD_BUTTON_DPAD_RIGHT, kSquare));
-            l.push_back(Pad("R", 0.62f, 0.72f, 300, kRightStick, kCircle, kGrey));
-            l.push_back(Pad("Y", 0.855f, 0.36f, 185, SDL_GAMEPAD_BUTTON_NORTH, kCircle, kYellow));
-            l.push_back(Pad("A", 0.855f, 0.76f, 185, SDL_GAMEPAD_BUTTON_SOUTH, kCircle, kGreen));
-            l.push_back(Pad("X", 0.78f, 0.56f, 185, SDL_GAMEPAD_BUTTON_WEST, kCircle, kBlue));
-            l.push_back(Pad("B", 0.93f, 0.56f, 185, SDL_GAMEPAD_BUTTON_EAST, kCircle, kRed));
+            l.push_back(Pad("LT", 0.05f, 0.10f, 115, kLeftTrigger, kSquare));
+            l.push_back(Pad("LB", 0.18f, 0.10f, 115, SDL_GAMEPAD_BUTTON_LEFT_SHOULDER, kWide));
+            l.push_back(Pad("RT", 0.95f, 0.10f, 115, kRightTrigger, kSquare));
+            l.push_back(Pad("RB", 0.82f, 0.10f, 115, SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER, kWide));
+            l.push_back(Pad("Back", 0.45f, 0.10f, 80, SDL_GAMEPAD_BUTTON_BACK));
+            l.push_back(Pad("Start", 0.55f, 0.10f, 80, SDL_GAMEPAD_BUTTON_START));
+            l.push_back(Pad("L", 0.14f, 0.68f, 190, kLeftStick, kCircle, 0x333333));
+            l.push_back(Pad("\xE2\x96\xB2", 0.34f, 0.61f, 90, SDL_GAMEPAD_BUTTON_DPAD_UP, kSquare));
+            l.push_back(Pad("\xE2\x96\xBC", 0.34f, 0.87f, 90, SDL_GAMEPAD_BUTTON_DPAD_DOWN, kSquare));
+            l.push_back(Pad("\xE2\x97\x80", 0.29f, 0.74f, 90, SDL_GAMEPAD_BUTTON_DPAD_LEFT, kSquare));
+            l.push_back(Pad("\xE2\x96\xB6", 0.39f, 0.74f, 90, SDL_GAMEPAD_BUTTON_DPAD_RIGHT, kSquare));
+            l.push_back(Pad("R", 0.64f, 0.74f, 190, kRightStick, kCircle, 0x333333));
+            l.push_back(Pad("Y", 0.87f, 0.42f, 140, SDL_GAMEPAD_BUTTON_NORTH, kCircle, kYellow));
+            l.push_back(Pad("A", 0.87f, 0.74f, 140, SDL_GAMEPAD_BUTTON_SOUTH, kCircle, kGreen));
+            l.push_back(Pad("X", 0.805f, 0.58f, 140, SDL_GAMEPAD_BUTTON_WEST, kCircle, kBlue));
+            l.push_back(Pad("B", 0.935f, 0.58f, 140, SDL_GAMEPAD_BUTTON_EAST, kCircle, kRed));
             return l;
           }
 
@@ -545,25 +542,6 @@ jobs:
             return std::max(16.f, r / 2048.f * std::min(w, h) * scale);
           }
 
-          // Whether two layouts show the very same buttons: then switching from one to the other has
-          // nothing to change.
-          inline bool SameLayout(const Layout& a, const Layout& b) {
-            if (a.size() != b.size()) return false;
-            for (size_t i = 0; i < a.size(); i++) {
-              const Button &p = a[i], &q = b[i];
-              if (p.label != q.label || p.x != q.x || p.y != q.y || p.r != q.r || !(p.bind == q.bind) || p.latch != q.latch ||
-                  p.main != q.main || p.shape != q.shape || p.color != q.color)
-                return false;
-            }
-            return true;
-          }
-
-          // The size setting as it is used on a screen. A gamepad layout is wide: on a screen that is not
-          // (a tablet, a small phone) it would crowd, so there the buttons shrink to what the width allows.
-          inline float SizeScale(bool pad, float w, float h, float size) {
-            return pad ? size * std::min(1.f, 0.46f * w / std::max(h, 1.f)) : size;
-          }
-
           // The button whose centre is nearest the point, if the point is inside it (a
           // little generously); else -1.
           // Half the width and height of a button of radius r (points): a circle and a square are 2r
@@ -743,7 +721,7 @@ jobs:
             };
             Settings s;
             s.bridge = [d integerForKey:kTouchLayoutModeKey] == 0;
-            // The game is shown one device, by the layout: Xbox 360, an Xbox 360 gamepad; keyboard + mouse,
+            // The game is shown one device, by the layout: classic, an Xbox 360 gamepad; keyboard + mouse,
             // a keyboard and a mouse (no controller at all, as on a PC). Never both.
             s.pad = !s.bridge;
             s.opacity = pick(kTouchOpacityKey, kTouchOpacities, 4);
@@ -900,7 +878,7 @@ jobs:
           }
 
           // Whether a bind belongs to the device the game is shown: Xbox 360, gamepad buttons only; the
-          // input bridge, keys and mouse only. Anything else is never sent.
+          // keyboard + mouse, keys and mouse only. Anything else is never sent.
           bool Allowed(const Bind& b) {
             return g_s.pad ? b.kind == kPad : (b.kind == kKey || b.kind == kMouse);
           }
@@ -965,8 +943,6 @@ jobs:
             cell.textLabel.text = @(c.name);
             cell.textLabel.textColor = UIColor.whiteColor;
             cell.backgroundColor = [UIColor colorWithWhite:0.12 alpha:1];
-            cell.layer.cornerRadius = 0;
-            cell.layer.masksToBounds = NO;
             const Bind cur = self.current;
             cell.accessoryType = (cur.kind == self.kind && cur.code == c.code) ? UITableViewCellAccessoryCheckmark : UITableViewCellAccessoryNone;
             cell.tintColor = UIColor.systemOrangeColor;
@@ -980,14 +956,8 @@ jobs:
 
           // ---- The overlay ----
 
-          // The overlay takes as little of the game's time as it can: while no finger is on the screen it
-          // looks at things ten times a second, and only while one is (or the editor is open) sixty.
-          static void TouchSetBusy(bool busy);
-          static CFTimeInterval g_busyAt = 0;  // the last time a finger was down
-
           @interface GtaivTouchView : UIView
           - (void)tick;
-          - (BOOL)busy;
           @end
 
           @implementation GtaivTouchView {
@@ -995,7 +965,6 @@ jobs:
               int button = -1;  // index in the layout; else the stick (left) or the camera (right)
               bool left = false;    // keyboard + mouse's stick under the finger
               bool analog = false;  // on an on-screen analog stick (a button of the layout)
-              bool dead = false;    // its button went away under the finger (the layout changed): it does nothing now
               CGPoint start{}, at{}, last{}, grab{};
             };
             std::unordered_map<void*, Track> _tracks;
@@ -1003,7 +972,6 @@ jobs:
             NSMutableArray<UILabel*>* _labels;
             Layouts _layouts;
             std::vector<char> _latched;
-            std::vector<char> _held;  // a button under a finger
             std::vector<CGPoint> _defl;  // how far each analog stick is pushed, -1..1
             NSMutableArray* _nubs;       // each analog stick's thumb (NSNull for a button that is not one)
             Dirs _dirs;
@@ -1042,7 +1010,7 @@ jobs:
               _sel = -1;
               _ring = [self circle:NO];
               _knob = [self circle:NO];
-              _knob.backgroundColor = [UIColor colorWithWhite:0.85 alpha:std::min<CGFloat>(1, g_s.opacity + 0.2)];
+              _knob.backgroundColor = [UIColor colorWithWhite:0.85 alpha:std::min<CGFloat>(1, g_s.opacity + 0.2)];  // (no outline: told from the ring by its colour)
               _ring.hidden = _knob.hidden = YES;
               [self addSubview:_ring];
               [self addSubview:_knob];
@@ -1058,15 +1026,15 @@ jobs:
           - (UIView*)circle:(BOOL)main {
             UIView* v = [UIView new];
             v.userInteractionEnabled = NO;
-            // Flat and cheap to draw: one colour with the opacity in it (no view alpha, which would make
-            // the system draw the button and its words apart and then blend them), and no outline.
+            // Flat: one colour, the opacity inside it. No outline, and no alpha on the view (which would make
+            // the system draw the button and its words apart and blend them).
             v.backgroundColor = [(main ? UIColor.systemOrangeColor : UIColor.blackColor) colorWithAlphaComponent:g_s.opacity];
             return v;
           }
 
           - (CGFloat)radiusOf:(const Button&)b {
             const CGSize s = self.bounds.size;
-            return RadiusPts(b.r, float(s.width), float(s.height), [self scale]);
+            return RadiusPts(b.r, float(s.width), float(s.height), g_s.size);
           }
 
           - (CGPoint)placeOf:(const Button&)b {
@@ -1074,23 +1042,30 @@ jobs:
             return CGPointMake(b.x * s.width, b.y * s.height);
           }
 
-          // The scale the size setting has on this screen.
-          - (float)scale {
-            const CGSize s = self.bounds.size;
-            return SizeScale(g_s.pad, float(s.width), float(s.height), g_s.size);
+          - (CGFloat)pressedAlpha {
+            return std::min<CGFloat>(1, g_s.opacity + 0.35);
           }
 
-          // A button's colour, at the opacity it has now (pressed: more).
-          - (void)paint:(int)i pressed:(BOOL)on {
+          // Whether a button looks pressed: a finger is on it, or it is latched. Worked out from the
+          // fingers that are down, so there is no flag of its own that could be left set.
+          - (BOOL)isLit:(int)i {
+            if (i < int(_latched.size()) && _latched[i]) return YES;
+            for (const auto& kv : _tracks)
+              if (kv.second.button == i && !kv.second.analog) return YES;
+            return NO;
+          }
+
+          // The colour (with the opacity) and, in the editor, the yellow outline of the button picked.
+          - (void)paint:(int)i {
             if (i < 0 || i >= int(_buttons.count) || i >= int([self curLayout].size())) return;
             const Button& b = [self curLayout][i];
             UIColor* base = b.color ? [UIColor colorWithRed:((b.color >> 16) & 255) / 255.0 green:((b.color >> 8) & 255) / 255.0 blue:(b.color & 255) / 255.0 alpha:1]
                                     : (b.main ? UIColor.systemOrangeColor : UIColor.blackColor);
-            _buttons[i].backgroundColor = [base colorWithAlphaComponent:on ? [self pressedAlpha] : g_s.opacity];
-          }
-
-          - (CGFloat)pressedAlpha {
-            return std::min<CGFloat>(1, g_s.opacity + 0.35);
+            UIView* v = _buttons[i];
+            v.backgroundColor = [base colorWithAlphaComponent:[self isLit:i] ? [self pressedAlpha] : g_s.opacity];
+            const BOOL picked = _edit && i == _sel;
+            v.layer.borderColor = UIColor.systemYellowColor.CGColor;
+            v.layer.borderWidth = picked ? 3 : 0;
           }
 
           - (Layout&)curLayout {
@@ -1104,27 +1079,19 @@ jobs:
           - (void)releaseAll {
             LiftEverything();
             _dirs = Dirs();
-            std::fill(_held.begin(), _held.end(), 0);
-            std::fill(_latched.begin(), _latched.end(), 0);
-            for (size_t i = 0; i < _buttons.count && i < [self curLayout].size(); i++) [self paint:int(i) pressed:NO];
             std::fill(_defl.begin(), _defl.end(), CGPointMake(0, 0));
             for (size_t i = 0; i < _nubs.count && i < _defl.size(); i++) [self placeNub:int(i)];
             _tracks.clear();
             _ring.hidden = _knob.hidden = YES;
+            for (size_t i = 0; i < _buttons.count; i++) [self paint:int(i)];  // (nothing is held any more: all the usual colour)
           }
 
           // ---- Drawing the buttons
 
           - (void)styleButton:(int)i {
-            if (i < 0 || i >= int(_buttons.count) || i >= int([self curLayout].size()) || i >= int(_labels.count)) return;
+            if (i < 0 || i >= int(_buttons.count) || i >= int(_labels.count) || i >= int([self curLayout].size())) return;
             const Button& b = [self curLayout][i];
-            UIView* v = _buttons[i];
-            const BOOL on = (i < int(_latched.size()) && _latched[i]) || (i < int(_held.size()) && _held[i]);
-            [self paint:i pressed:on];
-            // (Only the button being edited has an outline.)
-            const BOOL picked = _edit && i == _sel;
-            v.layer.borderColor = UIColor.systemYellowColor.CGColor;
-            v.layer.borderWidth = picked ? 3 : 0;
+            [self paint:i];
             UILabel* l = _labels[i];
             NSString* name = Str(b.label);
             // (A stick shows no words in play; in the editor, what it is.)
@@ -1140,14 +1107,20 @@ jobs:
             _ctx = ctx;
             _laidOutFor = self.bounds.size;
             _latched.assign([self curLayout].size(), 0);
-            _held.assign([self curLayout].size(), 0);
             _defl.assign([self curLayout].size(), CGPointMake(0, 0));
             for (const Button& b : [self curLayout]) {
               UIView* v = [self circle:b.main];
-              UILabel* l = [UILabel new];
+              const CGFloat r = [self radiusOf:b];
+              float hw, hh;
+              HalfSize(b.shape, float(r), &hw, &hh);
+              const CGPoint c = [self placeOf:b];
+              v.frame = CGRectMake(c.x - hw, c.y - hh, 2 * hw, 2 * hh);
+              v.layer.cornerRadius = b.shape == kCircle ? hw : std::min(hw, hh) * 0.35;
+              UILabel* l = [[UILabel alloc] initWithFrame:v.bounds];
               l.numberOfLines = 3;
               l.textAlignment = NSTextAlignmentCenter;
               l.textColor = (b.color == 0xF5B800) ? UIColor.blackColor : UIColor.whiteColor;  // (dark words on the yellow)
+              l.font = [UIFont systemFontOfSize:std::clamp<CGFloat>(std::min<CGFloat>(hw, hh) * 0.42, 11, 24) weight:UIFontWeightSemibold];
               l.adjustsFontSizeToFitWidth = YES;
               l.minimumScaleFactor = 0.5;
               // (Drawn at full strength: the circle's alpha is the button's, not the words'.)
@@ -1156,7 +1129,10 @@ jobs:
                 l.text = @"";
                 UIView* nub = [UIView new];
                 nub.userInteractionEnabled = NO;
+                nub.bounds = CGRectMake(0, 0, hw * 0.8, hw * 0.8);
+                nub.layer.cornerRadius = hw * 0.4;
                 nub.backgroundColor = [UIColor colorWithWhite:0.75 alpha:1];
+                nub.center = CGPointMake(hw, hh);
                 [v addSubview:nub];
                 [_nubs addObject:nub];
               } else {
@@ -1166,61 +1142,30 @@ jobs:
               [_buttons addObject:v];
               [_labels addObject:l];
             }
-            for (size_t i = 0; i < _buttons.count; i++) {
-              [self place:int(i)];
-              [self styleButton:int(i)];
-            }
+            for (size_t i = 0; i < _buttons.count; i++) [self styleButton:int(i)];
             [self layoutEditUI];
-          }
-
-          // Where a button is and how big, its words and its thumb with it. Alone, so that the editor can
-          // change one button without building them all again.
-          - (void)place:(int)i {
-            if (i < 0 || i >= int(_buttons.count) || i >= int([self curLayout].size()) || i >= int(_labels.count)) return;
-            const Button& b = [self curLayout][i];
-            float hw, hh;
-            HalfSize(b.shape, float([self radiusOf:b]), &hw, &hh);
-            const CGPoint c = [self placeOf:b];
-            UIView* v = _buttons[i];
-            v.frame = CGRectMake(c.x - hw, c.y - hh, 2 * hw, 2 * hh);
-            v.layer.cornerRadius = b.shape == kCircle ? hw : 0;
-            v.layer.masksToBounds = NO;
-            UILabel* l = _labels[i];
-            l.frame = v.bounds;
-            l.font = [UIFont systemFontOfSize:std::clamp<CGFloat>(std::min<CGFloat>(hw, hh) * 0.42, 11, 24) weight:UIFontWeightSemibold];
-            if (i < int(_nubs.count) && [_nubs[i] isKindOfClass:UIView.class]) {
-              UIView* nub = _nubs[i];
-              nub.bounds = CGRectMake(0, 0, hw * 0.8, hw * 0.8);
-              nub.layer.cornerRadius = hw * 0.4;
-              [self placeNub:i];
-            }
           }
 
           // ---- Touches
 
-          - (BOOL)busy {
-            return _edit || !_tracks.empty();
-          }
-
           - (void)touchesBegan:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)event {
-            TouchSetBusy(true);
             if (_ctx < 0) return;
             const CGSize size = self.bounds.size;
             for (UITouch* touch in touches) {
               const CGPoint p = [touch locationInView:self];
               Track t;
               t.start = t.at = t.last = p;
-              t.button = HitTest([self curLayout], float(p.x), float(p.y), float(size.width), float(size.height), [self scale]);
+              t.button = HitTest([self curLayout], float(p.x), float(p.y), float(size.width), float(size.height), g_s.size);
               if (_edit) {
-                const int before = _sel;
+                const int was = _sel;
                 _sel = t.button;
                 if (t.button >= 0) {
                   const CGPoint c = [self placeOf:[self curLayout][t.button]];
                   t.grab = CGPointMake(c.x - p.x, c.y - p.y);
                 }
                 _tracks[(__bridge void*)touch] = t;
-                [self styleButton:before];  // (only the two whose outline changes)
-                [self styleButton:_sel];
+                [self paint:was];
+                [self paint:_sel];
                 [self updateEditUI];
                 continue;
               }
@@ -1232,7 +1177,7 @@ jobs:
               if (t.analog) {
                 if (_haptic) [_haptic impactOccurred];
                 [self moveAnalog:t.button to:p];
-              } else if (t.button >= 0 && t.button < int([self curLayout].size()) && t.button < int(_held.size()) && t.button < int(_latched.size())) {
+              } else if (t.button >= 0) {
                 const Button& b = [self curLayout][t.button];
                 if (_haptic) [_haptic impactOccurred];
                 if (b.latch) {
@@ -1240,10 +1185,8 @@ jobs:
                   [self fire:b.bind down:_latched[t.button]];
                 } else {
                   [self fire:b.bind down:true];
-                  _held[t.button] = 1;
-                  [self paint:t.button pressed:YES];
                 }
-                [self styleButtonKeepingPress:t.button];
+                [self paint:t.button];
               } else if (t.left) {
                 const CGFloat R = g_s.stick;
                 _ring.frame = CGRectMake(p.x - R, p.y - R, 2 * R, 2 * R);
@@ -1254,11 +1197,6 @@ jobs:
                 _ring.hidden = _knob.hidden = NO;
               }
             }
-          }
-
-          - (void)styleButtonKeepingPress:(int)i {
-            if (i < 0 || i >= int(_latched.size()) || !_latched[i]) return;  // (a button held is painted already)
-            [self styleButton:i];
           }
 
           - (void)touchesMoved:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)event {
@@ -1313,22 +1251,11 @@ jobs:
 
           // An on-screen analog stick (Xbox 360): the thumb follows the finger inside the ring, and the pad's
           // stick is as far pushed as the thumb is from the middle.
-          // How far a stick's thumb goes from the middle, in points: the one distance that both the thumb
-          // on the screen and the finger's push (the pad's axis) are counted in, so that the thumb is where
-          // the finger is until the edge, and the axis is at full where the thumb stops.
-          - (CGFloat)travelOf:(int)i {
-            const Button& b = [self curLayout][i];
-            float hw, hh;
-            HalfSize(b.shape, float([self radiusOf:b]), &hw, &hh);
-            return std::max<CGFloat>(1, std::min(hw, hh) * 0.6);
-          }
-
           - (void)placeNub:(int)i {
-            if (i < 0 || i >= int(_nubs.count) || i >= int(_buttons.count) || i >= int(_defl.size()) || i >= int([self curLayout].size()) ||
-                ![_nubs[i] isKindOfClass:UIView.class]) return;
+            if (i < 0 || i >= int(_nubs.count) || i >= int(_buttons.count) || ![_nubs[i] isKindOfClass:UIView.class]) return;
             UIView* nub = _nubs[i];
             const CGSize s = _buttons[i].bounds.size;
-            const CGFloat travel = [self travelOf:i];
+            const CGFloat travel = std::min(s.width, s.height) / 2 * 0.6;
             nub.center = CGPointMake(s.width / 2 + _defl[i].x * travel, s.height / 2 + _defl[i].y * travel);
           }
 
@@ -1336,7 +1263,7 @@ jobs:
             if (i < 0 || i >= int([self curLayout].size()) || i >= int(_defl.size())) return;
             const Button& b = [self curLayout][i];
             const CGPoint c = [self placeOf:b];
-            const CGFloat travel = [self travelOf:i];
+            const CGFloat travel = [self radiusOf:b] * 0.6;
             CGFloat dx = (p.x - c.x) / travel, dy = (p.y - c.y) / travel;
             const CGFloat len = std::hypot(dx, dy);
             if (len > 1) {
@@ -1374,12 +1301,11 @@ jobs:
               }
               if (t.analog) {
                 [self releaseAnalog:t.button];
-              } else if (t.button >= 0 && t.button < int([self curLayout].size()) && t.button < int(_held.size()) && t.button < int(_latched.size())) {
+              } else if (t.button >= 0 && t.button < int([self curLayout].size())) {
                 const Button& b = [self curLayout][t.button];
                 if (!b.latch) {
                   [self fire:b.bind down:false];
-                  _held[t.button] = 0;
-                  [self paint:t.button pressed:NO];
+                  [self paint:t.button];  // (its finger is gone from the tracks already)
                 }
               } else if (t.left) {
                 _ring.hidden = _knob.hidden = YES;
@@ -1391,59 +1317,17 @@ jobs:
           - (void)touchesEnded:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)event { [self end:touches]; }
           - (void)touchesCancelled:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)event { [self end:touches]; }
 
-          // The layout changes (on foot, in a car, a menu) while fingers are down: the buttons are built again
-          // and what they held is let go, but the finger on the stick and the fingers that look around go on.
-          // A finger that was on a button that is gone does nothing until it lifts.
-          - (void)switchTo:(int)ctx {
-            auto kept = _tracks;  // (showLayout forgets them)
-            [self showLayout:ctx];
-            _tracks = kept;
-            for (auto& [key, t] : _tracks) {
-              if (t.left) {
-                [self applyLeft:t];
-              } else if (t.button >= 0 || t.analog) {
-                t.button = -1;
-                t.analog = false;
-                t.dead = true;
-              }
-            }
-          }
-
-          // The stick under the finger of the left half, as far as the finger has gone.
-          - (void)applyLeft:(const Track&)t {
-            const CGFloat R = g_s.stick;
-            CGFloat dx = t.at.x - t.start.x, dy = t.at.y - t.start.y;
-            const CGFloat len = std::hypot(dx, dy);
-            if (len > R) {
-              dx *= R / len;
-              dy *= R / len;
-            }
-            _ring.frame = CGRectMake(t.start.x - R, t.start.y - R, 2 * R, 2 * R);
-            _ring.layer.cornerRadius = R;
-            _knob.bounds = CGRectMake(0, 0, R * 0.72, R * 0.72);
-            _knob.layer.cornerRadius = R * 0.36;
-            _knob.center = CGPointMake(t.start.x + dx, t.start.y + dy);
-            _ring.hidden = _knob.hidden = NO;
-            [self moveStickX:dx / R y:dy / R];
-          }
-
           // Each frame: the right layout for the moment, and, in keyboard + mouse, the camera: the distance
           // the swipes went since the last frame, as mouse motion.
           - (void)tick {
             const int want = _edit ? _editCtx : g_context.load();
-            const BOOL resized = !CGSizeEqualToSize(_laidOutFor, self.bounds.size);
-            if (want != _ctx || resized) {
-              const int to = std::clamp(want, 0, int(kContextCount) - 1);
-              if (_ctx >= 0 && !_edit && !resized && SameLayout(_layouts.ctx[to], [self curLayout])) _ctx = want;  // (the same buttons: nothing to build, no finger to let go of)
-              else if (_ctx >= 0 && !_edit && !resized) [self switchTo:want];
-              else [self showLayout:want];
-            }
+            if (want != _ctx || !CGSizeEqualToSize(_laidOutFor, self.bounds.size)) [self showLayout:want];
             if (_edit) return;
             // The camera, from the swipes: the mouse, in keyboard + mouse. (Xbox 360 has its right stick.)
             if (g_s.pad || _ctx == kMenu) return;
             CGFloat dx = 0, dy = 0;
             for (auto& [key, t] : _tracks) {
-              if (t.button >= 0 || t.left || t.dead) continue;
+              if (t.button >= 0 || t.left) continue;
               dx += t.at.x - t.last.x;
               dy += t.at.y - t.last.y;
               t.last = t.at;
@@ -1460,9 +1344,8 @@ jobs:
             [b setTitle:title forState:UIControlStateNormal];
             [b setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
             b.titleLabel.font = [UIFont systemFontOfSize:15 weight:UIFontWeightSemibold];
-            b.backgroundColor = [UIColor colorWithWhite:0.14 alpha:1];  // (solid: nothing to blend, no outline to draw)
-            b.layer.cornerRadius = 0;
-            b.layer.masksToBounds = NO;
+            b.backgroundColor = [UIColor colorWithWhite:0.16 alpha:1];  // (solid, no outline: nothing to blend or stroke)
+            b.layer.cornerRadius = 8;
             b.tag = tag;
             [b addTarget:self action:@selector(chipTapped:) forControlEvents:UIControlEventTouchUpInside];
             [self addSubview:b];
@@ -1479,10 +1362,9 @@ jobs:
             _info = [UILabel new];
             _info.textColor = UIColor.whiteColor;
             _info.textAlignment = NSTextAlignmentCenter;
-            _info.font = [UIFont systemFontOfSize:15 weight:UIFontWeightMedium];
-            _info.backgroundColor = [UIColor colorWithWhite:0.14 alpha:1];
-            _info.layer.cornerRadius = 0;
-            _info.layer.masksToBounds = NO;
+            _info.font = [UIFont systemFontOfSize:14 weight:UIFontWeightMedium];
+            _info.backgroundColor = [UIColor colorWithWhite:0.16 alpha:1];
+            _info.layer.cornerRadius = 8;  // (the background follows the corner by itself: no mask)
             _info.userInteractionEnabled = NO;
             [self addSubview:_info];
             [self updateEditUI];
@@ -1495,13 +1377,13 @@ jobs:
           - (void)placeRow:(NSArray<UIButton*>*)row y:(CGFloat)y {
             CGFloat total = 6 * (row.count - 1);
             for (UIButton* b in row) {
-              const CGSize s = [b sizeThatFits:CGSizeMake(300, 40)];
-              b.frame = CGRectMake(0, 0, std::max<CGFloat>(s.width + 24, 48), 40);
+              const CGSize s = [b sizeThatFits:CGSizeMake(300, 36)];
+              b.frame = CGRectMake(0, 0, std::max<CGFloat>(s.width + 24, 44), 36);
               total += b.frame.size.width;
             }
             CGFloat x = (self.bounds.size.width - total) / 2;
             for (UIButton* b in row) {
-              b.frame = CGRectMake(x, y, b.frame.size.width, 40);
+              b.frame = CGRectMake(x, y, b.frame.size.width, 36);
               x += b.frame.size.width + 6;
             }
           }
@@ -1509,10 +1391,10 @@ jobs:
           - (void)layoutEditUI {
             if (!_pencil) return;
             const CGFloat top = [self topInset] + 6;
-            _pencil.frame = CGRectMake((self.bounds.size.width - 48) / 2, top, 48, 40);
+            _pencil.frame = CGRectMake((self.bounds.size.width - 44) / 2, top, 44, 36);
             [self placeRow:_row1 y:top];
-            [self placeRow:_row2 y:top + 46];
-            _info.frame = CGRectMake((self.bounds.size.width - 380) / 2, top + 92, 380, 30);
+            [self placeRow:_row2 y:top + 42];
+            _info.frame = CGRectMake((self.bounds.size.width - 360) / 2, top + 84, 360, 28);
             if (_picker) {
               const CGSize s = self.bounds.size;
               const CGFloat w = std::min<CGFloat>(420, s.width - 40), h = std::min<CGFloat>(380, s.height - 40);
@@ -1538,10 +1420,10 @@ jobs:
               [_row2[4] setTitle:@(kShapeNames[b.shape]) forState:UIControlStateNormal];
               _info.text = [NSString stringWithFormat:@"%@ → %@", Str(b.label), Str(BindName(b.bind))];
             } else {
-              _info.text = @"Drag a button to move it. Tap one to change it.";
+              _info.text = @"Drag a button, or tap one to change it";
             }
             [self layoutEditUI];
-            // (No dimming of the screen while editing: a layer over the whole picture is work every frame.)
+            // (The game is not dimmed while editing: the button picked has a yellow outline.)
           }
 
           - (void)save {
@@ -1549,10 +1431,32 @@ jobs:
             SaveLayouts(&_layouts);
           }
 
-          // Taps on - and + come one after the other: the layout is written once, a moment after the last.
+          // For the taps that come one after another (−, +, the shape): written once, a second after the last.
           - (void)saveSoon {
             [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(save) object:nil];
             [self performSelector:@selector(save) withObject:nil afterDelay:1.0];
+          }
+
+          // Size, shape and place of one button, its words and its thumb with it: what changes when a button
+          // is resized or reshaped, without building all of them again.
+          - (void)place:(int)i {
+            if (i < 0 || i >= int(_buttons.count) || i >= int(_labels.count) || i >= int([self curLayout].size())) return;
+            const Button& b = [self curLayout][i];
+            float hw, hh;
+            HalfSize(b.shape, float([self radiusOf:b]), &hw, &hh);
+            const CGPoint c = [self placeOf:b];
+            UIView* v = _buttons[i];
+            v.frame = CGRectMake(c.x - hw, c.y - hh, 2 * hw, 2 * hh);
+            v.layer.cornerRadius = b.shape == kCircle ? hw : std::min(hw, hh) * 0.35;
+            UILabel* l = _labels[i];
+            l.frame = v.bounds;
+            l.font = [UIFont systemFontOfSize:std::clamp<CGFloat>(std::min<CGFloat>(hw, hh) * 0.42, 11, 24) weight:UIFontWeightSemibold];
+            if (i < int(_nubs.count) && i < int(_defl.size()) && [_nubs[i] isKindOfClass:UIView.class]) {
+              UIView* nub = _nubs[i];
+              nub.bounds = CGRectMake(0, 0, hw * 0.8, hw * 0.8);
+              nub.layer.cornerRadius = hw * 0.4;
+              [self placeNub:i];
+            }
           }
 
           - (void)disarmReset {
@@ -1658,12 +1562,9 @@ jobs:
             [self closePicker];
             const Bind cur = [self curLayout][_sel].bind;
             _picker = [UIView new];
-            _picker.backgroundColor = [UIColor colorWithWhite:0.08 alpha:1];
-            _picker.layer.cornerRadius = 0;
-            _picker.layer.masksToBounds = NO;
-            // (Square and solid: no rounded mask to draw through.)
+            _picker.backgroundColor = [UIColor colorWithWhite:0.1 alpha:1];  // (solid and square: no mask, no blending)
             // Only what the layout's device has: gamepad buttons (Xbox 360), or keys and mouse buttons (the
-            // input bridge). The picker never offers the other kind.
+            // keyboard + mouse). The picker never offers the other kind.
             _kinds = g_s.pad ? std::vector<int>{kPad} : std::vector<int>{kKey, kMouse};
             NSMutableArray* names = [NSMutableArray array];
             for (int k : _kinds) [names addObject:k == kPad ? @"Gamepad" : k == kKey ? @"Keyboard" : @"Mouse"];
@@ -1683,13 +1584,6 @@ jobs:
             _pickTable.dataSource = _pickList;
             _pickTable.delegate = _pickList;
             _pickTable.backgroundColor = UIColor.clearColor;
-            _pickTable.separatorStyle = UITableViewCellSeparatorStyleNone;
-            _pickTable.layer.cornerRadius = 0;
-            _pickTable.layer.masksToBounds = NO;
-            _kindSeg.backgroundColor = [UIColor colorWithWhite:0.14 alpha:1];
-            _kindSeg.selectedSegmentTintColor = [UIColor colorWithWhite:0.24 alpha:1];
-            _kindSeg.layer.cornerRadius = 0;
-            _kindSeg.layer.masksToBounds = NO;
             [_picker addSubview:_kindSeg];
             [_picker addSubview:_pickTable];
             [self addSubview:_picker];
@@ -1743,7 +1637,7 @@ jobs:
           // A line in the session log every five seconds: how the game was running and how much memory it
           // had left, so that a log from a game the system closed shows what led to it.
           - (void)stateLine {
-            if (!lpmlog::Writing()) return;  // (logs off: no look at the memory either)
+            if (!lpmlog::Writing()) return;  // (logs off: not even a look at the memory)
             static CFTimeInterval last = 0;
             const CFTimeInterval now = CACurrentMediaTime();
             if (now - last < 5) return;
@@ -1788,9 +1682,9 @@ jobs:
               self.readout = [UILabel new];
               self.readout.numberOfLines = 0;
               self.readout.userInteractionEnabled = NO;
-              self.readout.backgroundColor = [UIColor colorWithWhite:0 alpha:1];
-              self.readout.layer.cornerRadius = 0;
-              self.readout.layer.masksToBounds = NO;
+              self.readout.backgroundColor = [UIColor colorWithWhite:0 alpha:0.5];
+              self.readout.layer.cornerRadius = 6;
+              self.readout.layer.masksToBounds = YES;
               self.readout.font = [UIFont monospacedDigitSystemFontOfSize:g_s.font weight:UIFontWeightSemibold];
               if (g_s.status) UIDevice.currentDevice.batteryMonitoringEnabled = YES;
             }
@@ -1847,28 +1741,10 @@ jobs:
             // (The readout stays above the buttons, and visible with a real pad.)
             if (self.readout.superview == top) [top bringSubviewToFront:self.readout];
             self.view.hidden = real;
-            if (!real) {
-              [self.view tick];
-              // (Back to the slow rate only a second after the last finger: the rate is not changed with every tap.)
-              const CFTimeInterval now = CACurrentMediaTime();
-              if ([self.view busy]) {
-                g_busyAt = now;
-                TouchSetBusy(true);
-              } else if (now - g_busyAt > 1.0) {
-                TouchSetBusy(false);
-              }
-            }
+            if (!real) [self.view tick];
           }
 
           @end
-
-          static CADisplayLink* g_link = nil;
-          static bool g_busy = true;
-          static void TouchSetBusy(bool busy) {
-            if (busy == g_busy || !g_link) return;
-            g_busy = busy;
-            g_link.preferredFrameRateRange = busy ? CAFrameRateRangeMake(30, 60, 60) : CAFrameRateRangeMake(5, 10, 10);
-          }
 
           // main.cpp: once the launcher is gone.
           void GtaivTouchStart() {
@@ -1876,9 +1752,7 @@ jobs:
             g_s = LoadSettings();
             static GtaivTouchDriver* driver = [GtaivTouchDriver new];
             CADisplayLink* link = [CADisplayLink displayLinkWithTarget:driver selector:@selector(frame:)];
-            link.preferredFrameRateRange = CAFrameRateRangeMake(5, 10, 10);
-            g_busy = false;
-            g_link = link;
+            link.preferredFrameRateRange = CAFrameRateRangeMake(30, 60, 60);
             [link addToRunLoop:NSRunLoop.mainRunLoop forMode:NSDefaultRunLoopMode];
           }
 
@@ -1895,12 +1769,10 @@ jobs:
           //   session.log  this run: everything the game and the runtime print (stderr and stdout), the
           //                touch controls' state line every few seconds, and, if it dies by a signal or an
           //                uncaught exception, what and where.
-          //   crash.log    the log of the run before, kept if its last lines say that it ended badly: a crash
-          //                line, or the game was running (state lines) and there is no ExitProcess(0) at the
-          //                end (the system closed it for memory, it was swiped away in the game). A run that
-          //                only sat in the launcher is not kept, so it never replaces a real crash log. The
-          //                game leaves through _Exit, which runs no exit hook: that is why the end of the
-          //                log is read, at the next start, instead of a marker file being removed.
+          //   crash.log    the log of the run before, kept if that run did not end the normal way (the system
+          //                closed it for memory, it crashed, it was swiped away): the file to send.
+          //   running      a marker that exists while a run is on; a run that finds it at the start knows
+          //                the one before ended badly.
           // Shared by launcher_ios.mm (the "Crash logs" section) and touch_ios.mm (the state line). The log
           // starts by itself when the app loads.
           #pragma once
@@ -1914,7 +1786,6 @@ jobs:
           #include <sys/stat.h>
           #include <unistd.h>
 
-          #include <algorithm>
           #include <atomic>
           #include <cerrno>
           #include <cstdio>
@@ -1923,8 +1794,8 @@ jobs:
           #include <exception>
           #include <thread>
 
-          // The "Write crash logs" switch of the launcher (on unless it was turned off). Read once at the start;
-          // turned off, the app writes no log, takes no signal, keeps no thread: nothing of this runs.
+          // The launcher's "Write crash logs" switch (on unless it was turned off). Read when the app starts: off,
+          // the app writes no log, catches no signal, starts no thread, and leaves the files that are there alone.
           static NSString* const kCrashLogsKey = @"CrashLogsEnabled";
 
           namespace lpmlog {
@@ -1933,20 +1804,15 @@ jobs:
           constexpr off_t kKeepBytes = 4 << 20;
 
           inline char g_dir[1024];
-          inline char g_session[1100], g_crash[1100];
+          inline char g_session[1100], g_crash[1100], g_marker[1100];
           inline int g_fd = -1;
           inline std::atomic<bool> g_started{false};
           inline std::terminate_handler g_prevTerminate = nullptr;
           inline void (*g_prevException)(NSException*) = nullptr;
-          inline struct sigaction g_prevAction[32];  // what each signal we take had before us
 
-          inline void RegisterCrashLogDefault() {
-            NSUserDefaults* d = NSUserDefaults.standardUserDefaults;
-            [d registerDefaults:@{ kCrashLogsKey : @YES }];
-          }
           inline bool Enabled() {
-            RegisterCrashLogDefault();
-            return [NSUserDefaults.standardUserDefaults boolForKey:kCrashLogsKey];
+            NSUserDefaults* d = NSUserDefaults.standardUserDefaults;
+            return [d objectForKey:kCrashLogsKey] == nil || [d boolForKey:kCrashLogsKey];
           }
           inline bool Writing() { return g_fd >= 0; }
           inline const char* Dir() { return g_dir; }
@@ -2005,11 +1871,7 @@ jobs:
             Raw("\n");
             Backtrace();
             // (The marker stays: the next run keeps this log as crash.log.)
-            // On to what was there before us (the default ends the process), as if we had not been here.
-            struct sigaction prev;
-            memset(&prev, 0, sizeof prev);  // (SIG_DFL)
-            if (sig > 0 && sig < 32 && g_prevAction[sig].sa_handler != SIG_IGN) prev = g_prevAction[sig];
-            sigaction(sig, &prev, nullptr);
+            signal(sig, SIG_DFL);
             raise(sig);
           }
 
@@ -2044,87 +1906,44 @@ jobs:
             if (g_prevException) g_prevException(e);
           }
 
-          // Copies bytes [from, to) of one file onto the end of another; returns how far it got.
-          inline off_t CopyRange(int rd, int wr, off_t from, off_t to) {
-            static char chunk[64 << 10];  // (only the trim thread comes here)
-            while (from < to) {
-              const ssize_t n = pread(rd, chunk, size_t(std::min<off_t>(to - from, off_t(sizeof chunk))), from);
-              if (n <= 0 || write(wr, chunk, size_t(n)) != n) break;
-              from += n;
-            }
-            return from;
-          }
-
-          // The session log, cut to its last 4 MB when it passes 8: the tail (from a line start) goes into a
-          // new file, which then takes the old one's place under the same descriptors, so the game's writes
-          // never stop; what was written while the copy ran is added after.
           inline void Trim() {
             struct stat st;
             if (g_fd < 0 || fstat(g_fd, &st) != 0 || st.st_size <= kMaxBytes) return;
-            char tmp[1110];
-            snprintf(tmp, sizeof tmp, "%s.tmp", g_session);
             const int rd = open(g_session, O_RDONLY);
-            const int nw = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_APPEND, 0644);
-            if (rd < 0 || nw < 0) {
-              if (rd >= 0) close(rd);
-              if (nw >= 0) close(nw);
-              return;
+            if (rd < 0) return;
+            char* keep = static_cast<char*>(malloc(size_t(kKeepBytes)));
+            if (keep) {
+              const ssize_t n = pread(rd, keep, size_t(kKeepBytes), st.st_size - kKeepBytes);
+              if (n > 0 && ftruncate(g_fd, 0) == 0) {
+                const ssize_t w = write(g_fd, keep, size_t(n));  // (the descriptor appends)
+                (void)w;
+              }
+              free(keep);
             }
-            off_t from = st.st_size - kKeepBytes;
-            char c = 0;
-            while (from < st.st_size && pread(rd, &c, 1, from) == 1 && c != '\n') from++;
-            if (from < st.st_size) from++;
-            const off_t copied = CopyRange(rd, nw, from, st.st_size);
-            if (rename(tmp, g_session) == 0) {
-              dup2(nw, g_fd);
-              dup2(nw, STDOUT_FILENO);
-              dup2(nw, STDERR_FILENO);
-              struct stat now;
-              if (fstat(rd, &now) == 0 && now.st_size > copied) CopyRange(rd, nw, copied, now.st_size);
-            } else {
-              unlink(tmp);
-            }
-            close(nw);
             close(rd);
           }
 
-          // Only reached by an exit() through the C library; the game itself leaves through _Exit. It decides
-          // nothing: the next start reads how this run ended from its log.
-          inline void OnExit() { Raw("[exit] exit() ran its hooks\n"); }
-
-          // Whether the run before ended badly, from the last 32 KB of its log. A crash line, or the game was
-          // running (a state line) and the log does not end with the game's own exit(0), ExitProcess(0) or
-          // TerminateProcess(self, 0). A run that never got past the launcher has no state line: not bad.
-          inline bool PreviousRunBad() {
-            constexpr off_t kTail = 32 << 10;
-            static char buf[kTail + 1];
-            const int fd = open(g_session, O_RDONLY);
-            if (fd < 0) return false;
-            struct stat st;
-            const off_t from = (fstat(fd, &st) == 0 && st.st_size > kTail) ? st.st_size - kTail : 0;
-            const ssize_t n = pread(fd, buf, size_t(kTail), from);
-            close(fd);
-            if (n <= 0) return false;
-            buf[n] = 0;
-            if (strstr(buf, "[crash] ")) return true;
-            if (strstr(buf, "ExitProcess(0)\n") || strstr(buf, "exit(0)\n") || strstr(buf, "TerminateProcess(self, 0)\n")) return false;
-            return strstr(buf, "[state] ") != nullptr;
+          inline void OnExit() {
+            Raw("[exit] the game ended the normal way\n");
+            unlink(g_marker);
           }
 
           // Once, early: this run's file, the one before kept if it ended badly, the handlers.
           inline void Start() {
             if (g_started.exchange(true)) return;
-            if (!Enabled()) return;  // (the logs and the crash log already there stay as they are)
+            if (!Enabled()) return;
             NSString* docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
             if (!docs) return;
             snprintf(g_dir, sizeof g_dir, "%s/Logs", docs.UTF8String);
             mkdir(g_dir, 0755);
             snprintf(g_session, sizeof g_session, "%s/session.log", g_dir);
             snprintf(g_crash, sizeof g_crash, "%s/crash.log", g_dir);
-            // The run before: kept as crash.log if its log says that it ended badly; else this run's log replaces it.
-            const bool kept = Exists(g_session) && PreviousRunBad() && rename(g_session, g_crash) == 0;
+            snprintf(g_marker, sizeof g_marker, "%s/running", g_dir);
+            if (Exists(g_marker) && Exists(g_session)) rename(g_session, g_crash);  // the run before ended badly
             g_fd = open(g_session, O_WRONLY | O_CREAT | O_TRUNC | O_APPEND, 0644);
             if (g_fd < 0) return;
+            const int m = open(g_marker, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+            if (m >= 0) close(m);
             dup2(g_fd, STDERR_FILENO);
             dup2(g_fd, STDOUT_FILENO);
             setvbuf(stdout, nullptr, _IOLBF, 0);
@@ -2134,13 +1953,13 @@ jobs:
             fprintf(stderr, "[start] iOS %s, %s, %.1f GB memory, app %s (%s)\n", pi.operatingSystemVersionString.UTF8String,
                     UIDevice.currentDevice.model.UTF8String, double(pi.physicalMemory) / (1 << 30),
                     [info[@"CFBundleShortVersionString"] UTF8String] ?: "?", [info[@"CFBundleVersion"] UTF8String] ?: "?");
-            if (kept) fprintf(stderr, "[start] the run before did not end the normal way: its log is crash.log\n");
+            if (Exists(g_crash)) fprintf(stderr, "[start] the run before did not end the normal way: its log is crash.log\n");
             struct sigaction sa;
             memset(&sa, 0, sizeof sa);
             sa.sa_handler = OnSignal;
             sigemptyset(&sa.sa_mask);
             // (SIGSEGV and SIGBUS are the runtime's own: it prints what it knows, and that goes to this log.)
-            for (int sig : {SIGABRT, SIGILL, SIGFPE, SIGTRAP}) sigaction(sig, &sa, &g_prevAction[sig]);
+            for (int sig : {SIGABRT, SIGILL, SIGFPE, SIGTRAP}) sigaction(sig, &sa, nullptr);
             g_prevTerminate = std::set_terminate(OnTerminate);
             g_prevException = NSGetUncaughtExceptionHandler();
             NSSetUncaughtExceptionHandler(OnException);
@@ -2173,19 +1992,18 @@ jobs:
               return @"Keyboard + mouse: the game sees a keyboard and a mouse only, and the buttons are keys and mouse buttons. "
                      @"Xbox 360: the game sees an Xbox 360 gamepad only, and the buttons are gamepad buttons. Never both. "
                      @"In game, tap the gear at the top of the screen to move, resize, reshape, add and re-bind buttons "
-                     @"(only of the layout you chose). Changes apply on the next start. A layout can be exported to a file and imported back (also from the clipboard).";
+                     @"(only of the layout you chose). Changes apply on the next start.";
             if (s == kDiagSection)
               return @"Turn the logging off when you are not hunting a bug: the app then writes nothing and keeps no log thread "
-                     @"(takes effect the next time the app starts; the logs already there stay). "
+                     @"(it takes effect the next time the app starts; the logs already there stay). "
                      @"If the game crashes or is closed by the system, open the app again and share the last crash log "
                      @"(the log of the run before, kept when that run did not end the normal way). "
                      @"The session log is this run so far.";
             // An episode\'s folder the game will not take,''')
-          rep('    case kFixesSection: return ShownFixCount();\n','    case kTouchSection: return TouchGroups().count + 2;  // its groups, the layout profiles, a reset\n    case kDiagSection: return 4;  // the switch, share the last crash log, share this run log, delete\n    case kFixesSection: return ShownFixCount();\n')
+          rep('    case kFixesSection: return ShownFixCount();\n','    case kTouchSection: return TouchGroups().count + 1;  // its groups, then a reset\n    case kDiagSection: return 4;  // the switch, share the last crash log, share this run log, delete\n    case kFixesSection: return ShownFixCount();\n')
           rep('  NSString* key;\n  if (ip.section == kGame ||','''  if (ip.section == kDiagSection) {
               if (ip.row == 0) {
                 cell.textLabel.text = @"Write crash logs";
-                cell.textLabel.numberOfLines = 0;
                 UISwitch* sw = [UISwitch new];
                 sw.on = lpmlog::Enabled();
                 sw.accessibilityIdentifier = kCrashLogsKey;
@@ -2201,11 +2019,9 @@ jobs:
               return cell;
             }
             if (ip.section == kTouchSection) {
-              const NSInteger extra = ip.row - NSInteger(TouchGroups().count);
-              if (extra >= 0) {
-                cell.textLabel.text = extra == 0 ? @"Layout profiles (import / export)" : @"Reset edited touch layouts";
-                if (extra == 0) cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
-                else cell.textLabel.textColor = UIColor.systemRedColor;
+              if (ip.row == NSInteger(TouchGroups().count)) {
+                cell.textLabel.text = @"Reset edited touch layout";
+                cell.textLabel.textColor = UIColor.systemRedColor;
               } else {
                 cell.textLabel.text = TouchGroups()[ip.row][0];
                 cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
@@ -2228,11 +2044,7 @@ jobs:
               return;
             }
             if (ip.section == kTouchSection) {
-              const NSInteger extra = ip.row - NSInteger(TouchGroups().count);
-              UIView* anchor = [table cellForRowAtIndexPath:ip] ?: self.view;
-              if (extra == 0) {
-                LpmProfileMenu(self, anchor);
-              } else if (extra == 1) {
+              if (ip.row == NSInteger(TouchGroups().count)) {
                 [_d removeObjectForKey:kTouchLayoutDataKey];
                 [_d removeObjectForKey:kTouchLayoutDataKmKey];
               } else {
@@ -2253,7 +2065,6 @@ jobs:
             [vc presentViewController:a animated:YES completion:nil];
           }
 
-          static void LpmShareFile(UIViewController* vc, NSString* path, UIView* anchor);
           static void LpmShareLog(UIViewController* vc, const char* path, bool crash, UIView* anchor) {
             struct stat st;
             if (!path || stat(path, &st) != 0 || st.st_size == 0) {
@@ -2262,115 +2073,11 @@ jobs:
                                 : @"This run has not written anything yet.", anchor);
               return;
             }
-            LpmShareFile(vc, @(path), anchor);
-          }
-
-          // The touch layouts, to a file and back. A profile is a text file: a first line, the device it is for
-          // (km: keyboard + mouse; xbox: Xbox 360), and the layout as the game saves it.
-          static NSString* const kLpmProfileHead = @"GTAIVPROFILE1";
-
-          static void LpmShareFile(UIViewController* vc, NSString* path, UIView* anchor) {
-            UIActivityViewController* share = [[UIActivityViewController alloc] initWithActivityItems:@[ [NSURL fileURLWithPath:path] ] applicationActivities:nil];
+            NSURL* url = [NSURL fileURLWithPath:@(path)];
+            UIActivityViewController* share = [[UIActivityViewController alloc] initWithActivityItems:@[ url ] applicationActivities:nil];
             share.popoverPresentationController.sourceView = anchor;
             share.popoverPresentationController.sourceRect = anchor.bounds;
             [vc presentViewController:share animated:YES completion:nil];
-          }
-
-          static NSString* LpmModeName(BOOL km) { return km ? @"Keyboard + mouse" : @"Xbox 360"; }
-
-          static void LpmExportProfile(UIViewController* vc, BOOL km, UIView* anchor) {
-            NSString* layout = [NSUserDefaults.standardUserDefaults stringForKey:km ? kTouchLayoutDataKmKey : kTouchLayoutDataKey];
-            if (!layout.length) {
-              LpmShowNote(vc, @"Nothing to export", [NSString stringWithFormat:@"The %@ layout has not been changed: it is the default one. Move or resize a button in game first (tap the gear), then export.", LpmModeName(km)], anchor);
-              return;
-            }
-            NSString* text = [NSString stringWithFormat:@"%@\\nmode=%@\\n%@", kLpmProfileHead, km ? @"km" : @"xbox", layout];
-            NSString* path = [NSTemporaryDirectory() stringByAppendingPathComponent:km ? @"LibertyProMax-Keyboard-mouse-layout.txt" : @"LibertyProMax-Xbox-360-layout.txt"];
-            NSError* err = nil;
-            if (![text writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:&err]) {
-              LpmShowNote(vc, @"Could not export", err.localizedDescription ?: @"The file could not be written.", anchor);
-              return;
-            }
-            LpmShareFile(vc, path, anchor);
-          }
-
-          // Checks the text (not the game's own reading of it, which happens on the next start and falls back to
-          // the default layout for anything it cannot use) and stores it for the device its first lines name.
-          static void LpmImportProfile(UIViewController* vc, NSString* text, UIView* anchor) {
-            text = [text stringByReplacingOccurrencesOfString:@"\\r\\n" withString:@"\\n"];
-            NSArray<NSString*>* lines = [text componentsSeparatedByString:@"\\n"];
-            NSString* why = nil;
-            BOOL km = YES;
-            NSMutableArray<NSString*>* body = [NSMutableArray array];
-            if (text.length > 200000 || lines.count < 6 || ![lines[0] isEqualToString:kLpmProfileHead]) why = @"This is not a layout profile of this app.";
-            else if ([lines[1] isEqualToString:@"mode=km"]) km = YES;
-            else if ([lines[1] isEqualToString:@"mode=xbox"]) km = NO;
-            else why = @"The profile does not say which layout it is for.";
-            if (!why) {
-              int contexts = 0;
-              for (NSUInteger i = 2; i < lines.count && !why; i++) {
-                NSString* l = lines[i];
-                if (l.length == 0 && i + 1 == lines.count) break;
-                if (i == 2) { if (![l isEqualToString:@"GTAIVTOUCH1"]) why = @"The layout inside is not one this version reads."; }
-                else if (l.length == 2 && [l characterAtIndex:0] == 'C' && [l characterAtIndex:1] == '0' + contexts) contexts++;
-                else {
-                  const NSUInteger bars = [l componentsSeparatedByString:@"|"].count - 1;
-                  if (contexts == 0 || bars < 7 || bars > 9 || l.length > 200) why = @"A line of the layout is not valid.";
-                }
-                [body addObject:l];
-              }
-              if (!why && contexts != 3) why = @"The layout is not complete.";
-              if (!why && body.count > 400) why = @"The layout has too many buttons.";
-            }
-            if (why) {
-              LpmShowNote(vc, @"Could not import", why, anchor);
-              return;
-            }
-            NSString* layout = [[body componentsJoinedByString:@"\\n"] stringByAppendingString:@"\\n"];
-            [NSUserDefaults.standardUserDefaults setObject:layout forKey:km ? kTouchLayoutDataKmKey : kTouchLayoutDataKey];
-            LpmShowNote(vc, @"Layout imported", [NSString stringWithFormat:@"The %@ layout is replaced. It applies the next time the game starts (a button that does not fit this layout is dropped then).", LpmModeName(km)], anchor);
-          }
-
-          @interface LpmProfilePicker : NSObject <UIDocumentPickerDelegate>
-          @property(weak) UIViewController* host;
-          @end
-          @implementation LpmProfilePicker
-          - (void)documentPicker:(UIDocumentPickerViewController*)c didPickDocumentsAtURLs:(NSArray<NSURL*>*)urls {
-            NSURL* url = urls.firstObject;
-            const BOOL scoped = [url startAccessingSecurityScopedResource];
-            NSString* text = url ? [NSString stringWithContentsOfURL:url encoding:NSUTF8StringEncoding error:nil] : nil;
-            if (scoped) [url stopAccessingSecurityScopedResource];
-            UIViewController* vc = self.host;
-            if (vc) LpmImportProfile(vc, text ?: @"", vc.view);
-          }
-          @end
-
-          static LpmProfilePicker* g_profilePicker = nil;
-          static void LpmPickProfile(UIViewController* vc);
-
-          // One tap on "Layout profiles": what can be done with the profile of each control style.
-          static void LpmProfileMenu(UIViewController* vc, UIView* anchor) {
-            UIAlertController* a = [UIAlertController alertControllerWithTitle:@"Layout profiles" message:@"A profile is the layout of one control style. Import reads which style a file is for."
-                                                                preferredStyle:UIAlertControllerStyleActionSheet];
-            [a addAction:[UIAlertAction actionWithTitle:@"Export Keyboard + mouse" style:UIAlertActionStyleDefault handler:^(UIAlertAction*) { LpmExportProfile(vc, YES, anchor); }]];
-            [a addAction:[UIAlertAction actionWithTitle:@"Export Xbox 360" style:UIAlertActionStyleDefault handler:^(UIAlertAction*) { LpmExportProfile(vc, NO, anchor); }]];
-            [a addAction:[UIAlertAction actionWithTitle:@"Import from a file" style:UIAlertActionStyleDefault handler:^(UIAlertAction*) { LpmPickProfile(vc); }]];
-            [a addAction:[UIAlertAction actionWithTitle:@"Import from the clipboard" style:UIAlertActionStyleDefault handler:^(UIAlertAction*) { LpmImportProfile(vc, UIPasteboard.generalPasteboard.string ?: @"", anchor); }]];
-            [a addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
-            a.popoverPresentationController.sourceView = anchor;
-            a.popoverPresentationController.sourceRect = anchor.bounds;
-            [vc presentViewController:a animated:YES completion:nil];
-          }
-
-          static void LpmPickProfile(UIViewController* vc) {
-            g_profilePicker = [LpmProfilePicker new];
-            g_profilePicker.host = vc;
-          #pragma clang diagnostic push
-          #pragma clang diagnostic ignored "-Wdeprecated-declarations"
-            UIDocumentPickerViewController* picker = [[UIDocumentPickerViewController alloc] initWithDocumentTypes:@[ @"public.plain-text", @"public.text" ] inMode:UIDocumentPickerModeImport];
-          #pragma clang diagnostic pop
-            picker.delegate = g_profilePicker;
-            [vc presentViewController:picker animated:YES completion:nil];
           }
 
           // One group of the touch settings, as a sheet of its own: a row for each setting, its choices
@@ -2386,7 +2093,7 @@ jobs:
           - (void)viewDidLoad {
             [super viewDidLoad];
             self.view.backgroundColor = [UIColor colorWithWhite:0.05 alpha:1];
-            _table = [[UITableView alloc] initWithFrame:self.view.bounds style:UITableViewStylePlain];
+            _table = [[UITableView alloc] initWithFrame:self.view.bounds style:UITableViewStyleInsetGrouped];
             _table.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
             _table.dataSource = self;
             _table.backgroundColor = UIColor.clearColor;
@@ -2395,16 +2102,9 @@ jobs:
             title.text = self.groupTitle;
             title.font = [UIFont preferredFontForTextStyle:UIFontTextStyleTitle2];
             title.textColor = UIColor.whiteColor;
-            title.backgroundColor = [UIColor colorWithWhite:0.14 alpha:1];
-            title.layer.cornerRadius = 0;
-            title.layer.masksToBounds = NO;
             [header addSubview:title];
             UIButton* done = [UIButton buttonWithType:UIButtonTypeSystem];
             [done setTitle:@"Done" forState:UIControlStateNormal];
-            [done setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
-            done.backgroundColor = [UIColor colorWithWhite:0.14 alpha:1];
-            done.layer.cornerRadius = 0;
-            done.layer.masksToBounds = NO;
             done.frame = CGRectMake(0, 8, 80, 40);
             done.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin;
             [done addTarget:self action:@selector(close) forControlEvents:UIControlEventTouchUpInside];
@@ -2436,10 +2136,6 @@ jobs:
             seg.selectedSegmentIndex = std::clamp<NSInteger>([NSUserDefaults.standardUserDefaults integerForKey:row[1]], 0, NSInteger(items.count) - 1);
             seg.accessibilityIdentifier = row[1];
             [seg addTarget:self action:@selector(changed:) forControlEvents:UIControlEventValueChanged];
-            seg.backgroundColor = [UIColor colorWithWhite:0.14 alpha:1];
-            seg.selectedSegmentTintColor = [UIColor colorWithWhite:0.24 alpha:1];
-            seg.layer.cornerRadius = 0;
-            seg.layer.masksToBounds = NO;
             [seg sizeToFit];
             cell.accessoryView = seg;
             return cell;
@@ -2455,15 +2151,6 @@ jobs:
           open(p,'w').write(s)
           IB_PY_END
           python3 -I "$RUNNER_TEMP/patch_launcher.py" src/launcher_ios.mm
-          grep -q '@{ kCrashLogsKey : @YES }' src/crash_log.h
-          grep -q 'if (!Enabled()) return;' src/crash_log.h
-          grep -q 'No dimming of the screen while editing' src/touch_ios.mm
-          grep -q 'UITableViewStylePlain' src/launcher_ios.mm
-          grep -q 'cell.textLabel.text = @"Write crash logs"' src/launcher_ios.mm
-          grep -q '@"Keyboard + mouse"' src/touch_options.h
-          grep -q '@"Xbox 360"' src/touch_options.h
-          ! grep -q '@"Input bridge"' src/touch_options.h
-          ! grep -q '@"Classic"' src/touch_options.h
           git status --short
           echo "input bridge: installed"
 
