@@ -272,15 +272,15 @@ jobs:
             l.push_back(Pad("Back", 0.44f, 0.09f, 120, SDL_GAMEPAD_BUTTON_BACK, kCircle));
             l.push_back(Pad("Start", 0.56f, 0.09f, 120, SDL_GAMEPAD_BUTTON_START, kCircle));
             l.push_back(Pad("L", 0.12f, 0.70f, 300, kLeftStick, kCircle, kGrey));
-            l.push_back(Pad("\xE2\x96\xB2", 0.31f, 0.575f, 150, SDL_GAMEPAD_BUTTON_DPAD_UP, kSquare));
-            l.push_back(Pad("\xE2\x96\xBC", 0.31f, 0.865f, 150, SDL_GAMEPAD_BUTTON_DPAD_DOWN, kSquare));
-            l.push_back(Pad("\xE2\x97\x80", 0.235f, 0.72f, 150, SDL_GAMEPAD_BUTTON_DPAD_LEFT, kSquare));
-            l.push_back(Pad("\xE2\x96\xB6", 0.385f, 0.72f, 150, SDL_GAMEPAD_BUTTON_DPAD_RIGHT, kSquare));
+            l.push_back(Pad("\xE2\x96\xB2", 0.31f, 0.575f, 125, SDL_GAMEPAD_BUTTON_DPAD_UP, kSquare));
+            l.push_back(Pad("\xE2\x96\xBC", 0.31f, 0.865f, 125, SDL_GAMEPAD_BUTTON_DPAD_DOWN, kSquare));
+            l.push_back(Pad("\xE2\x97\x80", 0.245f, 0.72f, 125, SDL_GAMEPAD_BUTTON_DPAD_LEFT, kSquare));
+            l.push_back(Pad("\xE2\x96\xB6", 0.375f, 0.72f, 125, SDL_GAMEPAD_BUTTON_DPAD_RIGHT, kSquare));
             l.push_back(Pad("R", 0.62f, 0.72f, 300, kRightStick, kCircle, kGrey));
-            l.push_back(Pad("Y", 0.845f, 0.36f, 185, SDL_GAMEPAD_BUTTON_NORTH, kCircle, kYellow));
-            l.push_back(Pad("A", 0.845f, 0.76f, 185, SDL_GAMEPAD_BUTTON_SOUTH, kCircle, kGreen));
-            l.push_back(Pad("X", 0.77f, 0.56f, 185, SDL_GAMEPAD_BUTTON_WEST, kCircle, kBlue));
-            l.push_back(Pad("B", 0.915f, 0.56f, 185, SDL_GAMEPAD_BUTTON_EAST, kCircle, kRed));
+            l.push_back(Pad("Y", 0.855f, 0.36f, 185, SDL_GAMEPAD_BUTTON_NORTH, kCircle, kYellow));
+            l.push_back(Pad("A", 0.855f, 0.76f, 185, SDL_GAMEPAD_BUTTON_SOUTH, kCircle, kGreen));
+            l.push_back(Pad("X", 0.78f, 0.56f, 185, SDL_GAMEPAD_BUTTON_WEST, kCircle, kBlue));
+            l.push_back(Pad("B", 0.93f, 0.56f, 185, SDL_GAMEPAD_BUTTON_EAST, kCircle, kRed));
             return l;
           }
 
@@ -1065,6 +1065,7 @@ jobs:
 
           // A button's colour, at the opacity it has now (pressed: more).
           - (void)paint:(int)i pressed:(BOOL)on {
+            if (i < 0 || i >= int(_buttons.count) || i >= int([self curLayout].size())) return;
             const Button& b = [self curLayout][i];
             UIColor* base = b.color ? [UIColor colorWithRed:((b.color >> 16) & 255) / 255.0 green:((b.color >> 8) & 255) / 255.0 blue:(b.color & 255) / 255.0 alpha:1]
                                     : (b.main ? UIColor.systemOrangeColor : UIColor.blackColor);
@@ -1086,20 +1087,19 @@ jobs:
           - (void)releaseAll {
             LiftEverything();
             _dirs = Dirs();
+            std::fill(_held.begin(), _held.end(), 0);
+            std::fill(_latched.begin(), _latched.end(), 0);
+            for (size_t i = 0; i < _buttons.count && i < [self curLayout].size(); i++) [self paint:int(i) pressed:NO];
             std::fill(_defl.begin(), _defl.end(), CGPointMake(0, 0));
             for (size_t i = 0; i < _nubs.count && i < _defl.size(); i++) [self placeNub:int(i)];
             _tracks.clear();
             _ring.hidden = _knob.hidden = YES;
-            for (size_t i = 0; i < _held.size() && i < _buttons.count; i++) {
-              if (!_held[i]) continue;
-              _held[i] = 0;
-              [self paint:int(i) pressed:i < _latched.size() && _latched[i]];
-            }
           }
 
           // ---- Drawing the buttons
 
           - (void)styleButton:(int)i {
+            if (i < 0 || i >= int(_buttons.count) || i >= int([self curLayout].size()) || i >= int(_labels.count)) return;
             const Button& b = [self curLayout][i];
             UIView* v = _buttons[i];
             const BOOL on = (i < int(_latched.size()) && _latched[i]) || (i < int(_held.size()) && _held[i]);
@@ -1146,9 +1146,8 @@ jobs:
                 l.text = @"";
                 UIView* nub = [UIView new];
                 nub.userInteractionEnabled = NO;
-                const CGFloat nubSize = std::min(hw, hh) * 0.8;  // (inside the ring for a wide or a tall one too)
-                nub.bounds = CGRectMake(0, 0, nubSize, nubSize);
-                nub.layer.cornerRadius = nubSize / 2;
+                nub.bounds = CGRectMake(0, 0, hw * 0.8, hw * 0.8);
+                nub.layer.cornerRadius = hw * 0.4;
                 nub.backgroundColor = [UIColor colorWithWhite:0.75 alpha:1];
                 nub.center = CGPointMake(hw, hh);
                 [v addSubview:nub];
@@ -1198,7 +1197,7 @@ jobs:
               if (t.analog) {
                 if (_haptic) [_haptic impactOccurred];
                 [self moveAnalog:t.button to:p];
-              } else if (t.button >= 0) {
+              } else if (t.button >= 0 && t.button < int([self curLayout].size()) && t.button < int(_held.size()) && t.button < int(_latched.size())) {
                 const Button& b = [self curLayout][t.button];
                 if (_haptic) [_haptic impactOccurred];
                 if (b.latch) {
@@ -1206,7 +1205,7 @@ jobs:
                   [self fire:b.bind down:_latched[t.button]];
                 } else {
                   [self fire:b.bind down:true];
-                  if (size_t(t.button) < _held.size()) _held[t.button] = 1;
+                  _held[t.button] = 1;
                   [self paint:t.button pressed:YES];
                 }
                 [self styleButtonKeepingPress:t.button];
@@ -1223,7 +1222,7 @@ jobs:
           }
 
           - (void)styleButtonKeepingPress:(int)i {
-            if (!_latched[i]) return;  // (a button held is painted already)
+            if (i < 0 || i >= int(_latched.size()) || !_latched[i]) return;  // (a button held is painted already)
             [self styleButton:i];
           }
 
@@ -1279,11 +1278,22 @@ jobs:
 
           // An on-screen analog stick (Xbox 360): the thumb follows the finger inside the ring, and the pad's
           // stick is as far pushed as the thumb is from the middle.
+          // How far a stick's thumb goes from the middle, in points: the one distance that both the thumb
+          // on the screen and the finger's push (the pad's axis) are counted in, so that the thumb is where
+          // the finger is until the edge, and the axis is at full where the thumb stops.
+          - (CGFloat)travelOf:(int)i {
+            const Button& b = [self curLayout][i];
+            float hw, hh;
+            HalfSize(b.shape, float([self radiusOf:b]), &hw, &hh);
+            return std::max<CGFloat>(1, std::min(hw, hh) * 0.6);
+          }
+
           - (void)placeNub:(int)i {
-            if (i < 0 || i >= int(_nubs.count) || i >= int(_buttons.count) || ![_nubs[i] isKindOfClass:UIView.class]) return;
+            if (i < 0 || i >= int(_nubs.count) || i >= int(_buttons.count) || i >= int(_defl.size()) || i >= int([self curLayout].size()) ||
+                ![_nubs[i] isKindOfClass:UIView.class]) return;
             UIView* nub = _nubs[i];
             const CGSize s = _buttons[i].bounds.size;
-            const CGFloat travel = std::min(s.width, s.height) / 2 * 0.6;
+            const CGFloat travel = [self travelOf:i];
             nub.center = CGPointMake(s.width / 2 + _defl[i].x * travel, s.height / 2 + _defl[i].y * travel);
           }
 
@@ -1291,9 +1301,7 @@ jobs:
             if (i < 0 || i >= int([self curLayout].size()) || i >= int(_defl.size())) return;
             const Button& b = [self curLayout][i];
             const CGPoint c = [self placeOf:b];
-            float hw, hh;
-            HalfSize(b.shape, float([self radiusOf:b]), &hw, &hh);
-            const CGFloat travel = std::min(hw, hh) * 0.6;  // (the same travel placeNub draws, for any shape)
+            const CGFloat travel = [self travelOf:i];
             CGFloat dx = (p.x - c.x) / travel, dy = (p.y - c.y) / travel;
             const CGFloat len = std::hypot(dx, dy);
             if (len > 1) {
@@ -1331,11 +1339,11 @@ jobs:
               }
               if (t.analog) {
                 [self releaseAnalog:t.button];
-              } else if (t.button >= 0) {
+              } else if (t.button >= 0 && t.button < int([self curLayout].size()) && t.button < int(_held.size()) && t.button < int(_latched.size())) {
                 const Button& b = [self curLayout][t.button];
                 if (!b.latch) {
                   [self fire:b.bind down:false];
-                  if (size_t(t.button) < _held.size()) _held[t.button] = 0;
+                  _held[t.button] = 0;
                   [self paint:t.button pressed:NO];
                 }
               } else if (t.left) {
@@ -1644,6 +1652,7 @@ jobs:
           // A line in the session log every five seconds: how the game was running and how much memory it
           // had left, so that a log from a game the system closed shows what led to it.
           - (void)stateLine {
+            if (!lpmlog::Writing()) return;  // (logs off: no look at the memory either)
             static CFTimeInterval last = 0;
             const CFTimeInterval now = CACurrentMediaTime();
             if (now - last < 5) return;
@@ -1816,6 +1825,10 @@ jobs:
           #include <exception>
           #include <thread>
 
+          // The "Write crash logs" switch of the launcher (on unless it was turned off). Read once at the start;
+          // turned off, the app writes no log, takes no signal, keeps no thread: nothing of this runs.
+          static NSString* const kCrashLogsKey = @"CrashLogsEnabled";
+
           namespace lpmlog {
 
           constexpr off_t kMaxBytes = 8 << 20;   // the session log is cut to its last 4 MB when it passes 8
@@ -1829,6 +1842,11 @@ jobs:
           inline void (*g_prevException)(NSException*) = nullptr;
           inline struct sigaction g_prevAction[32];  // what each signal we take had before us
 
+          inline bool Enabled() {
+            NSUserDefaults* d = NSUserDefaults.standardUserDefaults;
+            return [d objectForKey:kCrashLogsKey] == nil || [d boolForKey:kCrashLogsKey];
+          }
+          inline bool Writing() { return g_fd >= 0; }
           inline const char* Dir() { return g_dir; }
           inline const char* SessionPath() { return g_session; }
           inline const char* CrashPath() { return g_crash; }
@@ -1884,6 +1902,7 @@ jobs:
             Number(sig);
             Raw("\n");
             Backtrace();
+            // (The marker stays: the next run keeps this log as crash.log.)
             // On to what was there before us (the default ends the process), as if we had not been here.
             struct sigaction prev;
             memset(&prev, 0, sizeof prev);  // (SIG_DFL)
@@ -1993,6 +2012,7 @@ jobs:
           // Once, early: this run's file, the one before kept if it ended badly, the handlers.
           inline void Start() {
             if (g_started.exchange(true)) return;
+            if (!Enabled()) return;  // (the logs and the crash log already there stay as they are)
             NSString* docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
             if (!docs) return;
             snprintf(g_dir, sizeof g_dir, "%s/Logs", docs.UTF8String);
@@ -2051,26 +2071,39 @@ jobs:
               return @"Keyboard + mouse: the game sees a keyboard and a mouse only, and the buttons are keys and mouse buttons. "
                      @"Xbox 360: the game sees an Xbox 360 gamepad only, and the buttons are gamepad buttons. Never both. "
                      @"In game, tap the gear at the top of the screen to move, resize, reshape, add and re-bind buttons "
-                     @"(only of the layout you chose). Changes apply on the next start. Layout profiles: export the edited layout of a style to a file, or import one (from a file or the clipboard).";
+                     @"(only of the layout you chose). Changes apply on the next start. A layout can be exported to a file and imported back (also from the clipboard).";
             if (s == kDiagSection)
-              return @"If the game crashes or is closed by the system, open the app again and share the last crash log "
+              return @"Turn the logging off when you are not hunting a bug: the app then writes nothing and keeps no log thread "
+                     @"(takes effect the next time the app starts; the logs already there stay). "
+                     @"If the game crashes or is closed by the system, open the app again and share the last crash log "
                      @"(the log of the run before, kept when that run did not end the normal way). "
                      @"The session log is this run so far.";
             // An episode\'s folder the game will not take,''')
-          rep('    case kFixesSection: return ShownFixCount();\n','    case kTouchSection: return TouchGroups().count + 2;  // its groups, the layout profiles, a reset\n    case kDiagSection: return 3;  // share the last crash log, share this run log, delete\n    case kFixesSection: return ShownFixCount();\n')
+          rep('    case kFixesSection: return ShownFixCount();\n','    case kTouchSection: return TouchGroups().count + 2;  // its groups, the layout profiles, a reset\n    case kDiagSection: return 4;  // the switch, share the last crash log, share this run log, delete\n    case kFixesSection: return ShownFixCount();\n')
           rep('  NSString* key;\n  if (ip.section == kGame ||','''  if (ip.section == kDiagSection) {
-              static NSString* const kDiagTitles[] = {@"Share the last crash log", @"Share this run's log", @"Delete the logs"};
-              cell.textLabel.text = kDiagTitles[std::clamp<NSInteger>(ip.row, 0, 2)];
-              if (ip.row == 2) cell.textLabel.textColor = UIColor.systemRedColor;
+              if (ip.row == 0) {
+                cell.textLabel.text = @"Write crash logs";
+                cell.textLabel.numberOfLines = 0;
+                UISwitch* sw = [UISwitch new];
+                sw.on = lpmlog::Enabled();
+                sw.accessibilityIdentifier = kCrashLogsKey;
+                [sw addTarget:self action:@selector(switched:) forControlEvents:UIControlEventValueChanged];
+                cell.accessoryView = sw;
+                cell.selectionStyle = UITableViewCellSelectionStyleNone;
+                return cell;
+              }
+              static NSString* const kDiagTitles[] = {@"", @"Share the last crash log", @"Share this run's log", @"Delete the logs"};
+              cell.textLabel.text = kDiagTitles[std::clamp<NSInteger>(ip.row, 1, 3)];
+              if (ip.row == 3) cell.textLabel.textColor = UIColor.systemRedColor;
               cell.selectionStyle = UITableViewCellSelectionStyleDefault;
               return cell;
             }
             if (ip.section == kTouchSection) {
               const NSInteger extra = ip.row - NSInteger(TouchGroups().count);
               if (extra >= 0) {
-                static NSString* const kTitles[] = {@"Layout profiles", @"Reset edited touch layouts"};
-                cell.textLabel.text = kTitles[std::clamp<NSInteger>(extra, 0, 1)];
-                if (extra == 1) cell.textLabel.textColor = UIColor.systemRedColor;
+                cell.textLabel.text = extra == 0 ? @"Layout profiles (import / export)" : @"Reset edited touch layouts";
+                if (extra == 0) cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+                else cell.textLabel.textColor = UIColor.systemRedColor;
               } else {
                 cell.textLabel.text = TouchGroups()[ip.row][0];
                 cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
@@ -2082,12 +2115,13 @@ jobs:
             if (ip.section == kGame ||''')
           rep('''  if (ip.section != kGame || ip.row != NSInteger(GameRows().count) || !self.shaderPreparation.canCompile) return;''','''  if (ip.section == kDiagSection) {
               UIView* anchor = [table cellForRowAtIndexPath:ip] ?: self.view;
-              if (ip.row == 2) {
+              if (ip.row == 0) return;
+              if (ip.row == 3) {
                 unlink(lpmlog::CrashPath());
                 if (truncate(lpmlog::SessionPath(), 0) != 0) { /* (nothing to cut) */ }
                 LpmShowNote(self, @"Logs deleted", @"The logs are empty now.", anchor);
               } else {
-                LpmShareLog(self, ip.row == 0 ? lpmlog::CrashPath() : lpmlog::SessionPath(), ip.row == 0, anchor);
+                LpmShareLog(self, ip.row == 1 ? lpmlog::CrashPath() : lpmlog::SessionPath(), ip.row == 1, anchor);
               }
               return;
             }
@@ -2159,19 +2193,17 @@ jobs:
           }
 
           // Checks the text (not the game's own reading of it, which happens on the next start and falls back to
-          // the default layout for anything it cannot use) and stores it as the layout of the style asked for: a
-          // profile of the other style is refused, so that it never replaces the wrong layout.
-          static void LpmImportProfile(UIViewController* vc, NSString* text, BOOL km, UIView* anchor) {
+          // the default layout for anything it cannot use) and stores it for the device its first lines name.
+          static void LpmImportProfile(UIViewController* vc, NSString* text, UIView* anchor) {
             text = [text stringByReplacingOccurrencesOfString:@"\\r\\n" withString:@"\\n"];
             NSArray<NSString*>* lines = [text componentsSeparatedByString:@"\\n"];
             NSString* why = nil;
-            BOOL fileKm = YES;
+            BOOL km = YES;
             NSMutableArray<NSString*>* body = [NSMutableArray array];
             if (text.length > 200000 || lines.count < 6 || ![lines[0] isEqualToString:kLpmProfileHead]) why = @"This is not a layout profile of this app.";
-            else if ([lines[1] isEqualToString:@"mode=km"]) fileKm = YES;
-            else if ([lines[1] isEqualToString:@"mode=xbox"]) fileKm = NO;
+            else if ([lines[1] isEqualToString:@"mode=km"]) km = YES;
+            else if ([lines[1] isEqualToString:@"mode=xbox"]) km = NO;
             else why = @"The profile does not say which layout it is for.";
-            if (!why && fileKm != km) why = [NSString stringWithFormat:@"This profile is for %@, not for %@.", LpmModeName(fileKm), LpmModeName(km)];
             if (!why) {
               int contexts = 0;
               for (NSUInteger i = 2; i < lines.count && !why; i++) {
@@ -2199,7 +2231,6 @@ jobs:
 
           @interface LpmProfilePicker : NSObject <UIDocumentPickerDelegate>
           @property(weak) UIViewController* host;
-          @property BOOL km;
           @end
           @implementation LpmProfilePicker
           - (void)documentPicker:(UIDocumentPickerViewController*)c didPickDocumentsAtURLs:(NSArray<NSURL*>*)urls {
@@ -2208,64 +2239,36 @@ jobs:
             NSString* text = url ? [NSString stringWithContentsOfURL:url encoding:NSUTF8StringEncoding error:nil] : nil;
             if (scoped) [url stopAccessingSecurityScopedResource];
             UIViewController* vc = self.host;
-            if (vc) LpmImportProfile(vc, text ?: @"", self.km, vc.view);
+            if (vc) LpmImportProfile(vc, text ?: @"", vc.view);
           }
           @end
 
           static LpmProfilePicker* g_profilePicker = nil;
+          static void LpmPickProfile(UIViewController* vc);
 
-          static void LpmPickProfile(UIViewController* vc, BOOL km) {
+          // One tap on "Layout profiles": what can be done with the profile of each control style.
+          static void LpmProfileMenu(UIViewController* vc, UIView* anchor) {
+            UIAlertController* a = [UIAlertController alertControllerWithTitle:@"Layout profiles" message:@"A profile is the layout of one control style. Import reads which style a file is for."
+                                                                preferredStyle:UIAlertControllerStyleActionSheet];
+            [a addAction:[UIAlertAction actionWithTitle:@"Export Keyboard + mouse" style:UIAlertActionStyleDefault handler:^(UIAlertAction*) { LpmExportProfile(vc, YES, anchor); }]];
+            [a addAction:[UIAlertAction actionWithTitle:@"Export Xbox 360" style:UIAlertActionStyleDefault handler:^(UIAlertAction*) { LpmExportProfile(vc, NO, anchor); }]];
+            [a addAction:[UIAlertAction actionWithTitle:@"Import from a file" style:UIAlertActionStyleDefault handler:^(UIAlertAction*) { LpmPickProfile(vc); }]];
+            [a addAction:[UIAlertAction actionWithTitle:@"Import from the clipboard" style:UIAlertActionStyleDefault handler:^(UIAlertAction*) { LpmImportProfile(vc, UIPasteboard.generalPasteboard.string ?: @"", anchor); }]];
+            [a addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+            a.popoverPresentationController.sourceView = anchor;
+            a.popoverPresentationController.sourceRect = anchor.bounds;
+            [vc presentViewController:a animated:YES completion:nil];
+          }
+
+          static void LpmPickProfile(UIViewController* vc) {
             g_profilePicker = [LpmProfilePicker new];
             g_profilePicker.host = vc;
-            g_profilePicker.km = km;
           #pragma clang diagnostic push
           #pragma clang diagnostic ignored "-Wdeprecated-declarations"
             UIDocumentPickerViewController* picker = [[UIDocumentPickerViewController alloc] initWithDocumentTypes:@[ @"public.plain-text", @"public.text" ] inMode:UIDocumentPickerModeImport];
           #pragma clang diagnostic pop
             picker.delegate = g_profilePicker;
             [vc presentViewController:picker animated:YES completion:nil];
-          }
-
-          // Where a sheet points on an iPad.
-          static void LpmPointAt(UIAlertController* a, UIView* anchor) {
-            a.popoverPresentationController.sourceView = anchor;
-            a.popoverPresentationController.sourceRect = anchor.bounds;
-          }
-
-          // Import, for one style: from a file or from the clipboard.
-          static void LpmImportMenu(UIViewController* vc, BOOL km, UIView* anchor) {
-            UIAlertController* a = [UIAlertController alertControllerWithTitle:[NSString stringWithFormat:@"Import %@ layout", LpmModeName(km)]
-                                                                       message:@"The layout of this style is replaced by the profile."
-                                                                preferredStyle:UIAlertControllerStyleActionSheet];
-            [a addAction:[UIAlertAction actionWithTitle:@"From a file" style:UIAlertActionStyleDefault handler:^(UIAlertAction* action) {
-              LpmPickProfile(vc, km);
-            }]];
-            [a addAction:[UIAlertAction actionWithTitle:@"From the clipboard" style:UIAlertActionStyleDefault handler:^(UIAlertAction* action) {
-              LpmImportProfile(vc, UIPasteboard.generalPasteboard.string ?: @"", km, anchor);
-            }]];
-            [a addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
-            LpmPointAt(a, anchor);
-            [vc presentViewController:a animated:YES completion:nil];
-          }
-
-          // The one row, "Layout profiles": what can be done with the layout of each control style.
-          static void LpmProfileMenu(UIViewController* vc, UIView* anchor) {
-            UIAlertController* a = [UIAlertController alertControllerWithTitle:@"Layout profiles"
-                                                                       message:@"Export the edited layout of a control style to a file, or import one."
-                                                                preferredStyle:UIAlertControllerStyleActionSheet];
-            for (int style = 0; style < 2; style++) {
-              const BOOL km = style == 0;
-              NSString* name = LpmModeName(km);
-              [a addAction:[UIAlertAction actionWithTitle:[NSString stringWithFormat:@"%@: export", name] style:UIAlertActionStyleDefault handler:^(UIAlertAction* action) {
-                LpmExportProfile(vc, km, anchor);
-              }]];
-              [a addAction:[UIAlertAction actionWithTitle:[NSString stringWithFormat:@"%@: import", name] style:UIAlertActionStyleDefault handler:^(UIAlertAction* action) {
-                LpmImportMenu(vc, km, anchor);
-              }]];
-            }
-            [a addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
-            LpmPointAt(a, anchor);
-            [vc presentViewController:a animated:YES completion:nil];
           }
 
           // One group of the touch settings, as a sheet of its own: a row for each setting, its choices
