@@ -256,28 +256,29 @@ jobs:
             return b;
           }
 
+          // (The radii are sized so that, on a phone, the d-pad and the triggers come out about 44 points across.)
           // The Xbox 360 controller as it is drawn on its own: the left and the right analog stick, the
           // d-pad, LT RT LB RB, Back and Start, and A (green) B (red) X (blue) Y (yellow). The same in all
           // three contexts: a pad does not change with what the player is doing; each can be edited.
           inline Layout XboxLayout() {
             constexpr unsigned kGreen = 0x3CB043, kRed = 0xD7262A, kBlue = 0x1F6FD1, kYellow = 0xF5B800;
             Layout l;
-            l.push_back(Pad("LT", 0.05f, 0.10f, 115, kLeftTrigger, kSquare));
-            l.push_back(Pad("LB", 0.18f, 0.10f, 115, SDL_GAMEPAD_BUTTON_LEFT_SHOULDER, kWide));
-            l.push_back(Pad("RT", 0.95f, 0.10f, 115, kRightTrigger, kSquare));
-            l.push_back(Pad("RB", 0.82f, 0.10f, 115, SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER, kWide));
-            l.push_back(Pad("Back", 0.45f, 0.10f, 80, SDL_GAMEPAD_BUTTON_BACK));
-            l.push_back(Pad("Start", 0.55f, 0.10f, 80, SDL_GAMEPAD_BUTTON_START));
+            l.push_back(Pad("LT", 0.06f, 0.10f, 125, kLeftTrigger, kSquare));
+            l.push_back(Pad("LB", 0.19f, 0.10f, 115, SDL_GAMEPAD_BUTTON_LEFT_SHOULDER, kWide));
+            l.push_back(Pad("RT", 0.94f, 0.10f, 125, kRightTrigger, kSquare));
+            l.push_back(Pad("RB", 0.81f, 0.10f, 115, SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER, kWide));
+            l.push_back(Pad("Back", 0.45f, 0.10f, 110, SDL_GAMEPAD_BUTTON_BACK));
+            l.push_back(Pad("Start", 0.55f, 0.10f, 110, SDL_GAMEPAD_BUTTON_START));
             l.push_back(Pad("L", 0.14f, 0.68f, 190, kLeftStick, kCircle, 0x333333));
-            l.push_back(Pad("\xE2\x96\xB2", 0.34f, 0.61f, 90, SDL_GAMEPAD_BUTTON_DPAD_UP, kSquare));
-            l.push_back(Pad("\xE2\x96\xBC", 0.34f, 0.87f, 90, SDL_GAMEPAD_BUTTON_DPAD_DOWN, kSquare));
-            l.push_back(Pad("\xE2\x97\x80", 0.29f, 0.74f, 90, SDL_GAMEPAD_BUTTON_DPAD_LEFT, kSquare));
-            l.push_back(Pad("\xE2\x96\xB6", 0.39f, 0.74f, 90, SDL_GAMEPAD_BUTTON_DPAD_RIGHT, kSquare));
+            l.push_back(Pad("\xE2\x96\xB2", 0.36f, 0.57f, 125, SDL_GAMEPAD_BUTTON_DPAD_UP, kSquare));
+            l.push_back(Pad("\xE2\x96\xBC", 0.36f, 0.91f, 125, SDL_GAMEPAD_BUTTON_DPAD_DOWN, kSquare));
+            l.push_back(Pad("\xE2\x97\x80", 0.275f, 0.74f, 125, SDL_GAMEPAD_BUTTON_DPAD_LEFT, kSquare));
+            l.push_back(Pad("\xE2\x96\xB6", 0.445f, 0.74f, 125, SDL_GAMEPAD_BUTTON_DPAD_RIGHT, kSquare));
             l.push_back(Pad("R", 0.64f, 0.74f, 190, kRightStick, kCircle, 0x333333));
-            l.push_back(Pad("Y", 0.87f, 0.42f, 140, SDL_GAMEPAD_BUTTON_NORTH, kCircle, kYellow));
-            l.push_back(Pad("A", 0.87f, 0.74f, 140, SDL_GAMEPAD_BUTTON_SOUTH, kCircle, kGreen));
-            l.push_back(Pad("X", 0.805f, 0.58f, 140, SDL_GAMEPAD_BUTTON_WEST, kCircle, kBlue));
-            l.push_back(Pad("B", 0.935f, 0.58f, 140, SDL_GAMEPAD_BUTTON_EAST, kCircle, kRed));
+            l.push_back(Pad("Y", 0.865f, 0.38f, 140, SDL_GAMEPAD_BUTTON_NORTH, kCircle, kYellow));
+            l.push_back(Pad("A", 0.865f, 0.78f, 140, SDL_GAMEPAD_BUTTON_SOUTH, kCircle, kGreen));
+            l.push_back(Pad("X", 0.79f, 0.58f, 140, SDL_GAMEPAD_BUTTON_WEST, kCircle, kBlue));
+            l.push_back(Pad("B", 0.94f, 0.58f, 140, SDL_GAMEPAD_BUTTON_EAST, kCircle, kRed));
             return l;
           }
 
@@ -726,6 +727,10 @@ jobs:
             s.pad = !s.bridge;
             s.opacity = pick(kTouchOpacityKey, kTouchOpacities, 4);
             s.size = pick(kTouchSizeKey, kTouchSizes, 3);
+            // The Xbox 360 layout has 16 buttons, and on a phone's small screen they come out too small at the
+            // sizes the keyboard layout is happy with: there they start about a third bigger (Small is then about
+            // what Normal is on an iPad), and the setting still moves them a step each way.
+            if (s.pad && UIDevice.currentDevice.userInterfaceIdiom == UIUserInterfaceIdiomPhone) s.size = std::min(s.size * 1.3f, 1.3f);  // (capped: bigger would not fit side by side on the smallest phones)
             s.stick = pick(kTouchStickSizeKey, kTouchStickSizes, 3);
             s.lookFull = pick(kTouchLookSpeedKey, kTouchLookSpeeds, 4);
             s.haptics = [d integerForKey:kTouchHapticsKey] != 0;
@@ -1110,8 +1115,9 @@ jobs:
                 l.text = @"";
                 UIView* nub = [UIView new];
                 nub.userInteractionEnabled = NO;
-                nub.bounds = CGRectMake(0, 0, hw * 0.8, hw * 0.8);
-                nub.layer.cornerRadius = hw * 0.4;
+                const CGFloat nubSize = std::min(hw, hh) * 0.8;  // (inside the ring for a wide or a tall one too)
+                nub.bounds = CGRectMake(0, 0, nubSize, nubSize);
+                nub.layer.cornerRadius = nubSize / 2;
                 nub.backgroundColor = [UIColor colorWithWhite:0.75 alpha:1];
                 nub.layer.borderColor = UIColor.whiteColor.CGColor;
                 nub.layer.borderWidth = 2;
@@ -1251,7 +1257,9 @@ jobs:
             if (i < 0 || i >= int([self curLayout].size()) || i >= int(_defl.size())) return;
             const Button& b = [self curLayout][i];
             const CGPoint c = [self placeOf:b];
-            const CGFloat travel = [self radiusOf:b] * 0.6;
+            float hw, hh;
+            HalfSize(b.shape, float([self radiusOf:b]), &hw, &hh);
+            const CGFloat travel = std::min(hw, hh) * 0.6;  // (the same travel placeNub draws, for any shape)
             CGFloat dx = (p.x - c.x) / travel, dy = (p.y - c.y) / travel;
             const CGFloat len = std::hypot(dx, dy);
             if (len > 1) {
@@ -1732,10 +1740,11 @@ jobs:
           //   session.log  this run: everything the game and the runtime print (stderr and stdout), the
           //                touch controls' state line every few seconds, and, if it dies by a signal or an
           //                uncaught exception, what and where.
-          //   crash.log    the log of the run before, kept if that run did not end the normal way (the system
-          //                closed it for memory, it crashed, it was swiped away): the file to send.
-          //   running      a marker that exists while a run is on; a run that finds it at the start knows
-          //                the one before ended badly.
+          //   crash.log    the log of the run before, kept if its last lines say it ended badly: a crash line,
+          //                or the game running (state lines) and no ExitProcess(0) at the end (the system closed
+          //                it for memory, it was swiped away mid-game). A run that only sat in the launcher is
+          //                not kept. The game leaves through _Exit, which runs no atexit hook, so how a run
+          //                ended is read from the end of its log at the next start: the file to send.
           // Shared by launcher_ios.mm (the "Crash logs" section) and touch_ios.mm (the state line). The log
           // starts by itself when the app loads.
           #pragma once
@@ -1749,6 +1758,7 @@ jobs:
           #include <sys/stat.h>
           #include <unistd.h>
 
+          #include <algorithm>
           #include <atomic>
           #include <cerrno>
           #include <cstdio>
@@ -1763,11 +1773,12 @@ jobs:
           constexpr off_t kKeepBytes = 4 << 20;
 
           inline char g_dir[1024];
-          inline char g_session[1100], g_crash[1100], g_marker[1100];
+          inline char g_session[1100], g_crash[1100];
           inline int g_fd = -1;
           inline std::atomic<bool> g_started{false};
           inline std::terminate_handler g_prevTerminate = nullptr;
           inline void (*g_prevException)(NSException*) = nullptr;
+          inline struct sigaction g_prevAction[32];  // what each signal we take had before us
 
           inline const char* Dir() { return g_dir; }
           inline const char* SessionPath() { return g_session; }
@@ -1824,8 +1835,11 @@ jobs:
             Number(sig);
             Raw("\n");
             Backtrace();
-            // (The marker stays: the next run keeps this log as crash.log.)
-            signal(sig, SIG_DFL);
+            // On to whatever was there before us (the default ends the process), as if we were not here.
+            struct sigaction prev;
+            memset(&prev, 0, sizeof prev);  // (SIG_DFL)
+            if (sig > 0 && sig < 32 && g_prevAction[sig].sa_handler != SIG_IGN) prev = g_prevAction[sig];
+            sigaction(sig, &prev, nullptr);
             raise(sig);
           }
 
@@ -1860,26 +1874,73 @@ jobs:
             if (g_prevException) g_prevException(e);
           }
 
+          // Copies [from, to) of one file onto the end of another; returns where it got to.
+          inline off_t CopyRange(int rd, int wr, off_t from, off_t to) {
+            static char chunk[64 << 10];  // (only the trim thread comes here)
+            while (from < to) {
+              const ssize_t n = pread(rd, chunk, size_t(std::min<off_t>(to - from, off_t(sizeof chunk))), from);
+              if (n <= 0 || write(wr, chunk, size_t(n)) != n) break;
+              from += n;
+            }
+            return from;
+          }
+
+          // The session log, cut to its last 4 MB when it passes 8: a new file with the tail (from a line start),
+          // put in place of the old one under the same descriptors, so that the game's writers never stop and
+          // what they wrote while it was copied is added after.
           inline void Trim() {
             struct stat st;
             if (g_fd < 0 || fstat(g_fd, &st) != 0 || st.st_size <= kMaxBytes) return;
+            char tmp[1110];
+            snprintf(tmp, sizeof tmp, "%s.tmp", g_session);
             const int rd = open(g_session, O_RDONLY);
-            if (rd < 0) return;
-            char* keep = static_cast<char*>(malloc(size_t(kKeepBytes)));
-            if (keep) {
-              const ssize_t n = pread(rd, keep, size_t(kKeepBytes), st.st_size - kKeepBytes);
-              if (n > 0 && ftruncate(g_fd, 0) == 0) {
-                const ssize_t w = write(g_fd, keep, size_t(n));  // (the descriptor appends)
-                (void)w;
-              }
-              free(keep);
+            const int nw = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_APPEND, 0644);
+            if (rd < 0 || nw < 0) {
+              if (rd >= 0) close(rd);
+              if (nw >= 0) close(nw);
+              return;
             }
+            off_t from = st.st_size - kKeepBytes;
+            char c = 0;
+            while (from < st.st_size && pread(rd, &c, 1, from) == 1 && c != '\n') from++;
+            if (from < st.st_size) from++;
+            const off_t copied = CopyRange(rd, nw, from, st.st_size);
+            if (rename(tmp, g_session) == 0) {
+              dup2(nw, g_fd);
+              dup2(nw, STDOUT_FILENO);
+              dup2(nw, STDERR_FILENO);
+              struct stat now;
+              if (fstat(rd, &now) == 0 && now.st_size > copied) CopyRange(rd, nw, copied, now.st_size);
+            } else {
+              unlink(tmp);
+            }
+            close(nw);
             close(rd);
           }
 
+          // Only reached by an exit() through the C library: the game itself leaves through _Exit. Nothing is
+          // decided here; how a run ended is read from the end of its log at the next start.
           inline void OnExit() {
-            Raw("[exit] the game ended the normal way\n");
-            unlink(g_marker);
+            Raw("[exit] exit() ran its hooks\n");
+          }
+
+          // Whether the run before ended badly, from the last 32 KB of its log: a crash line, or the game was
+          // running (state lines) and the log does not end with the game's own exit(0) / ExitProcess(0) /
+          // TerminateProcess(self, 0) lines. A run that never got past the launcher is not a crash.
+          inline bool PreviousRunBad() {
+            constexpr off_t kTail = 32 << 10;
+            static char buf[kTail + 2];
+            const int fd = open(g_session, O_RDONLY);
+            if (fd < 0) return false;
+            struct stat st;
+            const off_t from = (fstat(fd, &st) == 0 && st.st_size > kTail) ? st.st_size - kTail : 0;
+            const ssize_t n = pread(fd, buf, size_t(kTail), from);
+            close(fd);
+            if (n <= 0) return false;
+            buf[n] = 0;
+            if (strstr(buf, "[crash] ")) return true;
+            if (strstr(buf, "ExitProcess(0)\n") || strstr(buf, "exit(0)\n") || strstr(buf, "TerminateProcess(self, 0)\n")) return false;
+            return strstr(buf, "[state] ") != nullptr;
           }
 
           // Once, early: this run's file, the one before kept if it ended badly, the handlers.
@@ -1891,12 +1952,10 @@ jobs:
             mkdir(g_dir, 0755);
             snprintf(g_session, sizeof g_session, "%s/session.log", g_dir);
             snprintf(g_crash, sizeof g_crash, "%s/crash.log", g_dir);
-            snprintf(g_marker, sizeof g_marker, "%s/running", g_dir);
-            if (Exists(g_marker) && Exists(g_session)) rename(g_session, g_crash);  // the run before ended badly
+            // The run before: kept as crash.log if its log says it ended badly; otherwise this run's log replaces it.
+            const bool kept = Exists(g_session) && PreviousRunBad() && rename(g_session, g_crash) == 0;
             g_fd = open(g_session, O_WRONLY | O_CREAT | O_TRUNC | O_APPEND, 0644);
             if (g_fd < 0) return;
-            const int m = open(g_marker, O_WRONLY | O_CREAT | O_TRUNC, 0644);
-            if (m >= 0) close(m);
             dup2(g_fd, STDERR_FILENO);
             dup2(g_fd, STDOUT_FILENO);
             setvbuf(stdout, nullptr, _IOLBF, 0);
@@ -1906,13 +1965,13 @@ jobs:
             fprintf(stderr, "[start] iOS %s, %s, %.1f GB memory, app %s (%s)\n", pi.operatingSystemVersionString.UTF8String,
                     UIDevice.currentDevice.model.UTF8String, double(pi.physicalMemory) / (1 << 30),
                     [info[@"CFBundleShortVersionString"] UTF8String] ?: "?", [info[@"CFBundleVersion"] UTF8String] ?: "?");
-            if (Exists(g_crash)) fprintf(stderr, "[start] the run before did not end the normal way: its log is crash.log\n");
+            if (kept) fprintf(stderr, "[start] the run before did not end the normal way: its log is crash.log\n");
             struct sigaction sa;
             memset(&sa, 0, sizeof sa);
             sa.sa_handler = OnSignal;
             sigemptyset(&sa.sa_mask);
             // (SIGSEGV and SIGBUS are the runtime's own: it prints what it knows, and that goes to this log.)
-            for (int sig : {SIGABRT, SIGILL, SIGFPE, SIGTRAP}) sigaction(sig, &sa, nullptr);
+            for (int sig : {SIGABRT, SIGILL, SIGFPE, SIGTRAP}) sigaction(sig, &sa, &g_prevAction[sig]);
             g_prevTerminate = std::set_terminate(OnTerminate);
             g_prevException = NSGetUncaughtExceptionHandler();
             NSSetUncaughtExceptionHandler(OnException);
