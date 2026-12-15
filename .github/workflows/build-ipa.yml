@@ -1209,7 +1209,7 @@ jobs:
           // The part of the screen the buttons are laid out in.
           - (CGRect)playRect {
             const CGSize s = self.bounds.size;
-            const Rect r = PlayRect(float(s.width), float(s.height), [self insets]);
+            const gtaiv::touch::Rect r = PlayRect(float(s.width), float(s.height), [self insets]);
             return CGRectMake(r.x, r.y, r.w, r.h);
           }
 
@@ -1632,7 +1632,7 @@ jobs:
             _info.frame = CGRectMake((self.bounds.size.width - 360) / 2, top + 84, 360, 28);
             if (_picker) {
               const CGSize s = self.bounds.size;
-              const Rect f = PickerFrame(float(s.width), float(s.height), [self insets], float(CGRectGetMaxY(_info.frame)));
+              const gtaiv::touch::Rect f = PickerFrame(float(s.width), float(s.height), [self insets], float(CGRectGetMaxY(_info.frame)));
               const CGFloat w = f.w, h = f.h;
               _picker.frame = CGRectMake(f.x, f.y, w, h);
               const CGFloat top = _kinds.size() < 2 ? 0 : 52;
@@ -3047,4 +3047,3 @@ jobs:
           git commit -q -m "Remove GTAIV.7z after a successful build"
           git push
           echo "::warning::GTAIV.7z is deleted from the branch but stays in the git history (and in forks). Anyone can still download that commit's copy and try the password offline."
-
