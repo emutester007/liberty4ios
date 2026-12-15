@@ -142,7 +142,8 @@ jobs:
           #     Back, Start); buttons are gamepad buttons.
           #   Never both. Edited in game with the gear at the top.
           # Adds a "Touch controls" and a "Crash logs" section to the launcher (Documents/Logs holds
-          # session.log and, after a bad exit, crash.log).
+          # session.log and, after a bad exit that left something to read, crash.log; the one before
+          # it is crash.1.log).
           # Refuses to run if upstream changed the two files it replaces or edits: use the
           # default "ref" (the commit this was written against), or untick "input_bridge".
           echo "43980d6a5aaa3ea91872c4d6b621e5d361bf544c9cef2fe9b9f1599bc8c284a0  src/touch_ios.mm" | shasum -a 256 -c -
@@ -747,6 +748,48 @@ jobs:
             return now;
           }
 
+          // Keyboard + mouse's stick as keys: WASD in play, the arrow keys in the menus. The screen can change
+          // from play to a menu (or back) while the finger stays on the stick, so each direction remembers the key it
+          // pressed and lets go of that one: letting go of the other set's key would leave the pressed one down.
+          class StickKeys {
+           public:
+            struct Change {
+              int code;
+              bool down;
+            };
+            // x, y: -1..1 (y down). The presses and releases to send, the releases first.
+            std::vector<Change> Move(float x, float y, bool menu) { return Apply(Hysteresis(now_, x, y), menu); }
+            // Every key of the stick let go.
+            std::vector<Change> Release() { return Apply(Dirs(), false); }
+            bool Held() const { return code_[0] || code_[1] || code_[2] || code_[3]; }
+
+           private:
+            std::vector<Change> Apply(const Dirs& next, bool menu) {
+              const bool want[4] = {next.up, next.left, next.down, next.right};
+              const int wasd[4] = {SDL_SCANCODE_W, SDL_SCANCODE_A, SDL_SCANCODE_S, SDL_SCANCODE_D};
+              const int arrows[4] = {SDL_SCANCODE_UP, SDL_SCANCODE_LEFT, SDL_SCANCODE_DOWN, SDL_SCANCODE_RIGHT};
+              std::vector<Change> out;
+              for (int i = 0; i < 4; i++) {
+                const int key = menu ? arrows[i] : wasd[i];
+                if (code_[i] && (!want[i] || code_[i] != key)) {  // let go, or held as the other set's key
+                  out.push_back({code_[i], false});
+                  code_[i] = 0;
+                }
+              }
+              for (int i = 0; i < 4; i++) {
+                if (want[i] && !code_[i]) {
+                  code_[i] = menu ? arrows[i] : wasd[i];
+                  out.push_back({code_[i], true});
+                }
+              }
+              now_ = next;
+              return out;
+            }
+
+            Dirs now_;
+            int code_[4] = {0, 0, 0, 0};  // the key each direction (up, left, down, right) holds now; 0: none
+          };
+
           }  // namespace gtaiv::touch
           IB_FILE_END
           cat > src/touch_options.h <<'IB_FILE_END'
@@ -1136,7 +1179,7 @@ jobs:
             std::vector<char> _latched;
             std::vector<CGPoint> _defl;  // how far each analog stick is pushed, -1..1
             NSMutableArray* _nubs;       // each analog stick's thumb (NSNull for a button that is not one)
-            Dirs _dirs;
+            StickKeys _stick;  // keyboard + mouse's stick: which key each direction holds
             int _ctx;  // the layout shown; -1: none yet
             UIView* _ring;
             UIView* _knob;
@@ -1283,7 +1326,7 @@ jobs:
             LiftEverything();
             _owners.Clear();
             std::fill(_latched.begin(), _latched.end(), 0);  // (the game lets go of what was latched too: no button stays lit)
-            _dirs = Dirs();
+            _stick = StickKeys();  // (LiftEverything let go of its keys)
             std::fill(_defl.begin(), _defl.end(), CGPointMake(0, 0));
             for (size_t i = 0; i < _nubs.count && i < _defl.size(); i++) [self placeNub:int(i)];
             _tracks.clear();
@@ -1431,7 +1474,7 @@ jobs:
               Track& t = it->second;
               t.at = [touch locationInView:self];
               if (_edit) {
-                if (t.button >= 0 && t.button < int(_buttons.count)) {
+                if (t.button >= 0 && t.button < int(_buttons.count) && t.button < int([self curLayout].size())) {  // (a button deleted under a second finger: the views are rebuilt on the next frame)
                   Button& b = [self curLayout][t.button];
                   const CGRect play = [self playRect];
                   b.x = float(std::clamp((t.at.x + t.grab.x - play.origin.x) / play.size.width, 0.0, 1.0));
@@ -1460,17 +1503,26 @@ jobs:
 
           - (void)moveStickX:(CGFloat)x y:(CGFloat)y {
             if (!g_s.pad) {
-              // The keyboard: WASD, and the arrow keys in the menus.
-              const Dirs now = Hysteresis(_dirs, float(x), float(y));
-              const bool menu = _ctx == kMenu;
-              auto set = [&](bool was, bool is, int code) {
-                if (was != is) [self fire:Bind{kKey, code} down:is];
-              };
-              set(_dirs.up, now.up, menu ? SDL_SCANCODE_UP : Kc('W'));
-              set(_dirs.left, now.left, menu ? SDL_SCANCODE_LEFT : Kc('A'));
-              set(_dirs.down, now.down, menu ? SDL_SCANCODE_DOWN : Kc('S'));
-              set(_dirs.right, now.right, menu ? SDL_SCANCODE_RIGHT : Kc('D'));
-              _dirs = now;
+              // The keyboard: WASD, and the arrow keys in the menus (see StickKeys: a key is let go as the key it was pressed).
+              for (const StickKeys::Change& c : _stick.Move(float(x), float(y), _ctx == kMenu)) [self fire:Bind{kKey, c.code} down:c.down];
+            }
+          }
+
+          // The finger that holds the stick, again, after the screen changed under it (play <-> a menu): the keys it
+          // presses are the other set's now.
+          - (void)refreshStick {
+            if (g_s.pad) return;
+            for (const auto& kv : _tracks) {
+              const Track& t = kv.second;
+              if (!t.left) continue;
+              const CGFloat R = g_s.stick;
+              CGFloat dx = t.at.x - t.start.x, dy = t.at.y - t.start.y;
+              const CGFloat len = std::hypot(dx, dy);
+              if (len > R) {
+                dx *= R / len;
+                dy *= R / len;
+              }
+              [self moveStickX:dx / R y:dy / R];
             }
           }
 
@@ -1546,6 +1598,7 @@ jobs:
           // Each frame: the right layout for the moment, and, in keyboard + mouse, the camera: the distance
           // the swipes went since the last frame, as mouse motion.
           - (void)tick {
+            const int before = _ctx;
             const int want = _edit ? _editCtx : g_context.load();
             if (_ctx < 0 || _edit) {
               if (want != _ctx || !CGRectEqualToRect(_laidOutPlay, [self playRect])) [self showLayout:want];
@@ -1558,6 +1611,8 @@ jobs:
               }
             }
             if (_edit) return;
+            // The screen changed with a finger on the stick (play <-> a menu): its keys are the other set's now.
+            if (before >= 0 && _ctx != before) [self refreshStick];
             // The camera, from the swipes: the mouse, in keyboard + mouse. (Xbox 360 has its right stick.)
             if (g_s.pad || _ctx == kMenu) return;
             CGFloat dx = 0, dy = 0;
@@ -2053,13 +2108,158 @@ jobs:
             g_hookCount.store(n + 1);
           }
           IB_FILE_END
+          cat > src/crash_rotate.h <<'IB_FILE_END'
+          // What becomes of the last run's session log when the app starts: kept as crash.log if the run left
+          // evidence of a crash, dropped if it left none. Plain C++ and POSIX (no UIKit), so it is tested on the
+          // runner (crash_log_test.cpp). Used by crash_log.h.
+          //
+          //   session.log  the log of the run (written by crash_log.h)
+          //   crash.log    the log of the last run that ended badly and said something
+          //   crash.1.log  the crash.log before that one
+          //   running      a marker that exists from the start of a run until it ends the normal way
+          //
+          // A run is kept as crash.log when its log holds "[crash]" (a signal, an uncaught exception), or when the
+          // marker was left (the run did not end the normal way) and the log holds "[state]" (the game was running:
+          // the system closed it for memory, it was swiped away). A log of only "[start]" (a launcher opened and
+          // closed) says nothing, so it never replaces a crash.log. A log that ends with "[exit]" ended the normal
+          // way even if the marker could not be removed.
+          #pragma once
+
+          #include <fcntl.h>
+          #include <sys/stat.h>
+          #include <unistd.h>
+
+          #include <algorithm>
+          #include <cerrno>
+          #include <cstdio>
+          #include <cstring>
+          #include <string>
+          #include <string_view>
+
+          namespace lpmlog {
+
+          struct Files {
+            std::string session, crash, crash1, marker;
+          };
+
+          // What was found of the run before, and what was done about it.
+          enum class Previous {
+            kNone,           // no log of a run before
+            kNormal,         // it ended the normal way (nothing to keep)
+            kUninformative,  // it ended badly but its log says nothing (only "[start]", or empty): nothing to keep
+            kPromoted,       // its log is crash.log now (the crash.log before it, if it had anything, is crash.1.log)
+            kStuck,          // it has something to keep and could not be moved: it stays where it is, and is not cut
+          };
+
+          using RenameFn = int (*)(const char*, const char*);
+
+          inline bool FileExists(const char* path) {
+            struct stat st;
+            return stat(path, &st) == 0;
+          }
+
+          constexpr size_t kScanChunk = 64 * 1024;
+
+          struct Scan {
+            bool crash = false;  // holds "[crash]"
+            bool state = false;  // holds "[state]"
+            bool exit = false;   // holds "[exit]"
+          };
+
+          // One pass over a file. A marker cut by the end of a chunk is still found (the chunks overlap). A file that
+          // cannot be opened or read says nothing: what could be read is what counts.
+          inline Scan ScanFile(const char* path) {
+            Scan s;
+            const int fd = open(path, O_RDONLY);
+            if (fd < 0) return s;
+            constexpr size_t kKeep = 7;  // the longest marker, "[crash]", less one
+            std::string buf;
+            buf.resize(kKeep + kScanChunk);
+            size_t carry = 0;
+            for (;;) {
+              const ssize_t n = read(fd, &buf[carry], kScanChunk);
+              if (n < 0 && errno == EINTR) continue;
+              if (n <= 0) break;
+              const std::string_view v(buf.data(), carry + size_t(n));
+              s.crash = s.crash || v.find("[crash]") != std::string_view::npos;
+              s.state = s.state || v.find("[state]") != std::string_view::npos;
+              s.exit = s.exit || v.find("[exit]") != std::string_view::npos;
+              carry = std::min(kKeep, v.size());
+              std::memmove(&buf[0], v.data() + v.size() - carry, carry);
+            }
+            close(fd);
+            return s;
+          }
+
+          // A log worth keeping: it says what happened.
+          inline bool HasEvidence(const char* path) {
+            const Scan s = ScanFile(path);
+            return s.crash || s.state;
+          }
+
+          // The log of the run before, at the start of a run. Nothing is cut here: the caller cuts session.log only when
+          // this says it is safe (anything but kStuck). Every rename replaces its target whole or leaves it as it was; if
+          // one fails, what was done is undone, or (the undo failing too) what was moved stays in crash.1.log.
+          inline Previous HandlePrevious(const Files& f, RenameFn rename_fn = ::rename) {
+            if (!FileExists(f.session.c_str())) return Previous::kNone;
+            const bool marker = FileExists(f.marker.c_str());
+            const Scan s = ScanFile(f.session.c_str());
+            const bool badEnd = marker && !s.exit;
+            if (!(s.crash || (badEnd && s.state))) return marker ? Previous::kUninformative : Previous::kNormal;
+
+            // A crash.log that says something is kept as crash.1.log; one that says nothing is simply replaced (it must
+            // not push out the crash.1.log before it).
+            bool backedUp = false;
+            if (FileExists(f.crash.c_str()) && HasEvidence(f.crash.c_str())) {
+              if (rename_fn(f.crash.c_str(), f.crash1.c_str()) != 0) return Previous::kStuck;  // nothing changed
+              backedUp = true;
+            }
+            if (rename_fn(f.session.c_str(), f.crash.c_str()) != 0) {
+              if (backedUp) rename_fn(f.crash1.c_str(), f.crash.c_str());  // (if this fails too, crash.1.log holds it)
+              return Previous::kStuck;
+            }
+            return Previous::kPromoted;
+          }
+
+          struct Run {
+            Previous previous = Previous::kNone;
+            int fd = -1;  // session.log, open for this run; -1: it could not be
+          };
+
+          // The start of a run: the run before is dealt with, session.log is opened (cut, unless the run before could not
+          // be kept: then this run is written after it, so nothing is lost), and the marker is put.
+          inline Run BeginRun(const Files& f, RenameFn rename_fn = ::rename) {
+            Run r;
+            r.previous = HandlePrevious(f, rename_fn);
+            const int flags = O_WRONLY | O_CREAT | O_APPEND | (r.previous == Previous::kStuck ? 0 : O_TRUNC);
+            r.fd = open(f.session.c_str(), flags, 0644);
+            if (r.fd < 0) return r;
+            const int m = open(f.marker.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+            if (m >= 0) close(m);
+            return r;
+          }
+
+          // The end of a run the normal way: said in the log, and the marker removed.
+          inline void FinishNormally(int fd, const char* marker) {
+            if (fd >= 0) {
+              static const char kLine[] = "[exit] the game ended the normal way\n";
+              const ssize_t n = write(fd, kLine, sizeof kLine - 1);
+              (void)n;
+            }
+            unlink(marker);
+          }
+
+          }  // namespace lpmlog
+          IB_FILE_END
           cat > src/crash_log.h <<'IB_FILE_END'
           // The game's log, kept where the player can send it: Documents/Logs/.
           //   session.log  this run: everything the game and the runtime print (stderr and stdout), the
           //                touch controls' state line every few seconds, and, if it dies by a signal or an
           //                uncaught exception, what and where.
-          //   crash.log    the log of the run before, kept if that run did not end the normal way (the system
-          //                closed it for memory, it crashed, it was swiped away): the file to send.
+          //   crash.log    the log of the last run that did not end the normal way and left something to read
+          //                (it crashed, or the system closed it for memory, or it was swiped away while the game
+          //                ran): the file to send. A run that only opened the launcher says nothing and never
+          //                replaces it. The crash.log before it is kept as crash.1.log (crash_rotate.h says how).
           //   running      a marker that exists while a run is on; a run that finds it at the start knows
           //                the one before ended badly.
           // Shared by launcher_ios.mm (the "Crash logs" section) and touch_ios.mm (the state line). The log
@@ -2083,6 +2283,8 @@ jobs:
           #include <exception>
           #include <thread>
 
+          #include "crash_rotate.h"
+
           // The launcher's "Write crash logs" switch (on unless it was turned off). Read when the app starts: off,
           // the app writes no log, catches no signal, starts no thread, and leaves the files that are there alone.
           static NSString* const kCrashLogsKey = @"CrashLogsEnabled";
@@ -2093,7 +2295,7 @@ jobs:
           constexpr off_t kKeepBytes = 4 << 20;
 
           inline char g_dir[1024];
-          inline char g_session[1100], g_crash[1100], g_marker[1100];
+          inline char g_session[1100], g_crash[1100], g_crash1[1100], g_marker[1100];
           inline int g_fd = -1;
           inline std::atomic<bool> g_started{false};
           inline std::terminate_handler g_prevTerminate = nullptr;
@@ -2107,6 +2309,7 @@ jobs:
           inline const char* Dir() { return g_dir; }
           inline const char* SessionPath() { return g_session; }
           inline const char* CrashPath() { return g_crash; }
+          inline const char* PreviousCrashPath() { return g_crash1; }
 
           inline bool Exists(const char* path) {
             struct stat st;
@@ -2212,10 +2415,7 @@ jobs:
             close(rd);
           }
 
-          inline void OnExit() {
-            Raw("[exit] the game ended the normal way\n");
-            unlink(g_marker);
-          }
+          inline void OnExit() { FinishNormally(g_fd, g_marker); }
 
           // Once, early: this run's file, the one before kept if it ended badly, the handlers.
           inline void Start() {
@@ -2227,12 +2427,13 @@ jobs:
             mkdir(g_dir, 0755);
             snprintf(g_session, sizeof g_session, "%s/session.log", g_dir);
             snprintf(g_crash, sizeof g_crash, "%s/crash.log", g_dir);
+            snprintf(g_crash1, sizeof g_crash1, "%s/crash.1.log", g_dir);
             snprintf(g_marker, sizeof g_marker, "%s/running", g_dir);
-            if (Exists(g_marker) && Exists(g_session)) rename(g_session, g_crash);  // the run before ended badly
-            g_fd = open(g_session, O_WRONLY | O_CREAT | O_TRUNC | O_APPEND, 0644);
+            // The run before: kept as crash.log if it left something to read; else dropped. If it has something to keep
+            // and cannot be moved, it stays in session.log and this run is written after it (see crash_rotate.h).
+            const Run run = BeginRun(Files{g_session, g_crash, g_crash1, g_marker});
+            g_fd = run.fd;
             if (g_fd < 0) return;
-            const int m = open(g_marker, O_WRONLY | O_CREAT | O_TRUNC, 0644);
-            if (m >= 0) close(m);
             dup2(g_fd, STDERR_FILENO);
             dup2(g_fd, STDOUT_FILENO);
             setvbuf(stdout, nullptr, _IOLBF, 0);
@@ -2242,7 +2443,12 @@ jobs:
             fprintf(stderr, "[start] iOS %s, %s, %.1f GB memory, app %s (%s)\n", pi.operatingSystemVersionString.UTF8String,
                     UIDevice.currentDevice.model.UTF8String, double(pi.physicalMemory) / (1 << 30),
                     [info[@"CFBundleShortVersionString"] UTF8String] ?: "?", [info[@"CFBundleVersion"] UTF8String] ?: "?");
-            if (Exists(g_crash)) fprintf(stderr, "[start] the run before did not end the normal way: its log is crash.log\n");
+            if (run.previous == Previous::kPromoted)
+              fprintf(stderr, "[start] the run before did not end the normal way: its log is crash.log (the one before it, crash.1.log)\n");
+            else if (run.previous == Previous::kStuck)
+              fprintf(stderr, "[start] the run before did not end the normal way, and its log could not be moved to crash.log: it is above, in this file\n");
+            else if (Exists(g_crash))
+              fprintf(stderr, "[start] crash.log is the log of an earlier run\n");
             struct sigaction sa;
             memset(&sa, 0, sizeof sa);
             sa.sa_handler = OnSignal;
@@ -2325,6 +2531,7 @@ jobs:
               if (ip.row == 0) return;
               if (ip.row == 3) {
                 unlink(lpmlog::CrashPath());
+                unlink(lpmlog::PreviousCrashPath());
                 if (truncate(lpmlog::SessionPath(), 0) != 0) { /* (nothing to cut) */ }
                 LpmShowNote(self, @"Logs deleted", @"The logs are empty now.", anchor);
               } else {
@@ -2443,7 +2650,7 @@ jobs:
           git status --short
           echo "input bridge: installed"
 
-      - name: Unit tests (touch controls model, no device)
+      - name: Unit tests (touch controls model and crash log, no device)
         if: ${{ inputs.input_bridge }}
         working-directory: lpm
         run: |
@@ -2900,6 +3107,101 @@ jobs:
             CHECK(hb && hb->bind.code == SDL_SCANCODE_SPACE);
           }
 
+          // ---- Keyboard + mouse's stick: the key a direction pressed is the key it lets go ----
+
+          // The same two lines as touch_ios.mm's moveStickX: each change goes through the bus (Fire).
+          static void Send(Bus* bus, const std::vector<StickKeys::Change>& changes) {
+            for (const StickKeys::Change& c : changes) {
+              if (c.down) bus->Down({kKey, c.code});
+              else bus->Up({kKey, c.code});
+            }
+          }
+
+          static int HeldCount(Bus* bus) { return int(bus->Drain().size()); }  // (drains: call last)
+
+          static void TestStickKeys() {
+            const Bind W{kKey, SDL_SCANCODE_W}, A{kKey, SDL_SCANCODE_A}, UP{kKey, SDL_SCANCODE_UP}, LEFT{kKey, SDL_SCANCODE_LEFT};
+
+            // Plain play: W while pushed up, let go when the finger lifts.
+            {
+              StickKeys s;
+              Bus bus;
+              Send(&bus, s.Move(0, -1, false));
+              CHECK(bus.Held(W) && s.Held());
+              Send(&bus, s.Move(0, -1, false));  // the same push again: nothing new
+              CHECK(HeldCount(&bus) == 1);
+            }
+            {
+              StickKeys s;
+              CHECK(s.Move(0, -1, false).size() == 1);
+              CHECK(s.Move(0, -0.3f, false).empty());  // (still held: it falls below 0.25 to turn off)
+              CHECK(s.Move(0, -0.2f, false).size() == 1);
+              CHECK(!s.Held());
+              CHECK(s.Release().empty());  // nothing held: nothing to let go
+            }
+
+            // The screen becomes a menu with the finger still pushing up: W is let go (not left down), the up arrow is
+            // pressed in its place, and lifting the finger lets go of the arrow.
+            {
+              StickKeys s;
+              Bus bus;
+              Send(&bus, s.Move(0, -1, false));
+              CHECK(bus.Held(W));
+              const std::vector<StickKeys::Change> sw = s.Move(0, -1, true);
+              CHECK(sw.size() == 2 && sw[0].code == SDL_SCANCODE_W && !sw[0].down && sw[1].code == SDL_SCANCODE_UP && sw[1].down);  // releases first
+              Send(&bus, sw);
+              CHECK(!bus.Held(W) && bus.Held(UP));
+              Send(&bus, s.Move(0, 0, true));  // the finger lifts in the menu
+              CHECK(!bus.Held(W) && !bus.Held(UP) && !s.Held());
+              CHECK(HeldCount(&bus) == 0);
+            }
+
+            // The other way: a menu closes with the finger down; two directions at once (up + left).
+            {
+              StickKeys s;
+              Bus bus;
+              Send(&bus, s.Move(-1, -1, true));
+              CHECK(bus.Held(UP) && bus.Held(LEFT));
+              Send(&bus, s.Move(-1, -1, false));
+              CHECK(!bus.Held(UP) && !bus.Held(LEFT) && bus.Held(W) && bus.Held(A));
+              Send(&bus, s.Move(0, 0, false));
+              CHECK(HeldCount(&bus) == 0);
+            }
+
+            // The finger moves while the screen changed in between: one direction ends, another begins, in the other set.
+            {
+              StickKeys s;
+              Bus bus;
+              Send(&bus, s.Move(0, -1, false));  // W
+              Send(&bus, s.Move(1, 0, true));    // menu: up ends, right begins
+              CHECK(!bus.Held(W) && !bus.Held(UP) && bus.Held({kKey, SDL_SCANCODE_RIGHT}));
+              Send(&bus, s.Release());
+              CHECK(HeldCount(&bus) == 0);
+            }
+
+            // Another button presses W too: the stick's change of keys lets go of its own press only.
+            {
+              StickKeys s;
+              Bus bus;
+              bus.Down(W);  // (a button bound to W, held by another finger)
+              Send(&bus, s.Move(0, -1, false));
+              Send(&bus, s.Move(0, -1, true));
+              CHECK(bus.Held(W));   // the button still holds it
+              CHECK(bus.Held(UP));
+              Send(&bus, s.Release());
+              CHECK(bus.Held(W) && !bus.Held(UP));
+            }
+
+            // Release() lets go of everything the stick holds, whichever set it is in.
+            {
+              StickKeys s;
+              Bus bus;
+              Send(&bus, s.Move(-1, 1, false));
+              Send(&bus, s.Release());
+              CHECK(HeldCount(&bus) == 0 && !s.Held());
+            }
+          }
+
           int main() {
             TestBus();
             TestLatchWithOtherFinger();
@@ -2912,12 +3214,374 @@ jobs:
             TestStickSize();
             TestPicker();
             TestRunJump();
+            TestStickKeys();
             std::printf("%d checks, %d failed\n", g_run, g_fail);
             return g_fail ? 1 : 0;
           }
           IB_TEST_END
           clang++ -std=c++20 -Isrc -I"$(brew --prefix sdl3)/include" "$RUNNER_TEMP/touch_tests/touch_model_test.cpp" -o "$RUNNER_TEMP/touch_tests/run"
           "$RUNNER_TEMP/touch_tests/run"
+          # What becomes of the last run's log at the start (src/crash_rotate.h): plain C++ and files in a temporary folder.
+          # crash_log.h itself (UIKit, signal handlers) is not run here.
+          cat > "$RUNNER_TEMP/touch_tests/crash_log_test.cpp" <<'IB_TEST2_END'
+          // Unit tests for what becomes of the last run's log at the start of a run (src/crash_rotate.h): plain C++
+          // and POSIX on the runner, in a temporary folder, no device. They do NOT run crash_log.h itself (UIKit, signal
+          // handlers, the app's lifecycle): that is only checked on a device.
+          #include <cstdio>
+          #include <cstdlib>
+          #include <string>
+
+          #include "crash_rotate.h"
+
+          using namespace lpmlog;
+
+          static int g_run = 0, g_fail = 0;
+          #define CHECK(c)                                                  \
+            do {                                                            \
+              g_run++;                                                      \
+              if (!(c)) {                                                   \
+                g_fail++;                                                   \
+                std::printf("FAIL  line %d: %s\n", __LINE__, #c);          \
+              }                                                             \
+            } while (0)
+
+          static void Put(const std::string& path, const std::string& text) {
+            FILE* f = std::fopen(path.c_str(), "wb");
+            if (f) {
+              std::fwrite(text.data(), 1, text.size(), f);
+              std::fclose(f);
+            }
+          }
+
+          static std::string Get(const std::string& path) {
+            FILE* f = std::fopen(path.c_str(), "rb");
+            if (!f) return "<missing>";
+            std::string s;
+            char b[4096];
+            size_t n;
+            while ((n = std::fread(b, 1, sizeof b, f)) > 0) s.append(b, n);
+            std::fclose(f);
+            return s;
+          }
+
+          static bool Has(const std::string& path) { return FileExists(path.c_str()); }
+
+          // A folder of its own for each test, like Documents/Logs.
+          struct Dir {
+            std::string path;
+            Files f;
+            Dir() {
+              char t[] = "/tmp/lpmlogXXXXXX";
+              path = mkdtemp(t) ? t : "";
+              f.session = path + "/session.log";
+              f.crash = path + "/crash.log";
+              f.crash1 = path + "/crash.1.log";
+              f.marker = path + "/running";
+            }
+            ~Dir() {
+              for (const std::string* p : {&f.session, &f.crash, &f.crash1, &f.marker}) unlink(p->c_str());
+              rmdir(path.c_str());
+            }
+          };
+
+          static const char* kStart = "[start] iOS 26.0, iPhone, 8.0 GB memory, app 1.0 (1)\n";
+          static const char* kState = "[state] fps 58, context 0, device keyboard+mouse, footprint 2100 MB, 900 MB left, heat 0\n";
+          static const char* kCrash = "\n[crash] SIGABRT (abort: an assertion, or an uncaught error) number 6\n[crash] stack:\n";
+
+          // A run, as crash_log.h's Start() begins it, with what it wrote, and how it ended.
+          enum End { kSwiped, kNormal, kCrashed };
+          static Previous Launch(const Dir& d, const std::string& wrote, End end, RenameFn rn = ::rename, int* fdOut = nullptr) {
+            const Run r = BeginRun(d.f, rn);
+            CHECK(r.fd >= 0);
+            if (r.fd < 0) return r.previous;
+            const ssize_t n = write(r.fd, wrote.data(), wrote.size());
+            (void)n;
+            if (end == kNormal) FinishNormally(r.fd, d.f.marker.c_str());
+            if (fdOut) *fdOut = r.fd;
+            else close(r.fd);
+            return r.previous;
+          }
+
+          // ---- A session of only "[start]" ----
+
+          static void TestOnlyStart() {
+            Dir d;
+            Put(d.f.session, kStart);
+            Put(d.f.marker, "");
+            CHECK(HandlePrevious(d.f) == Previous::kUninformative);
+            CHECK(!Has(d.f.crash) && !Has(d.f.crash1));  // no crash log made of it
+            CHECK(Get(d.f.session) == kStart);           // (nothing is cut by HandlePrevious: the caller does it)
+
+            // ...and it never replaces a crash.log that says something.
+            Put(d.f.crash, std::string(kStart) + kState + kCrash);
+            const std::string keep = Get(d.f.crash);
+            CHECK(HandlePrevious(d.f) == Previous::kUninformative);
+            CHECK(Get(d.f.crash) == keep && !Has(d.f.crash1));
+          }
+
+          // ---- A session with [state] ----
+
+          static void TestState() {
+            Dir d;
+            Put(d.f.session, std::string(kStart) + kState);
+            Put(d.f.marker, "");
+            CHECK(HandlePrevious(d.f) == Previous::kPromoted);
+            CHECK(Get(d.f.crash) == std::string(kStart) + kState);
+            CHECK(!Has(d.f.session));  // (moved, whole)
+            CHECK(!Has(d.f.crash1));   // (there was no crash.log to keep)
+
+            // [state] with no marker: the run ended the normal way (its marker was removed): not a crash.
+            Dir e;
+            Put(e.f.session, std::string(kStart) + kState);
+            CHECK(HandlePrevious(e.f) == Previous::kNormal);
+            CHECK(!Has(e.f.crash));
+
+            // [state], a marker that could not be removed, but "[exit]": it ended the normal way.
+            Dir g;
+            Put(g.f.session, std::string(kStart) + kState + "[exit] the game ended the normal way\n");
+            Put(g.f.marker, "");
+            CHECK(HandlePrevious(g.f) == Previous::kUninformative);
+            CHECK(!Has(g.f.crash));
+          }
+
+          // ---- A session with [crash] ----
+
+          static void TestCrash() {
+            Dir d;
+            Put(d.f.session, std::string(kStart) + kCrash);
+            Put(d.f.marker, "");
+            CHECK(HandlePrevious(d.f) == Previous::kPromoted);
+            CHECK(Get(d.f.crash) == std::string(kStart) + kCrash);
+
+            // A crash is kept even if no marker was left (it is evidence by itself).
+            Dir e;
+            Put(e.f.session, std::string(kStart) + kCrash);
+            CHECK(HandlePrevious(e.f) == Previous::kPromoted && Has(e.f.crash));
+
+            // Interrupted writes: a marker cut in the middle says nothing.
+            for (const char* cut : {"[cras", "[stat", "[crash", "[", "[exi"}) {
+              Dir f;
+              Put(f.f.session, std::string(kStart) + cut);
+              Put(f.f.marker, "");
+              CHECK(HandlePrevious(f.f) == Previous::kUninformative && !Has(f.f.crash));
+            }
+
+            // A marker across the end of a read chunk is found all the same.
+            for (size_t shift = 0; shift < 8; shift++) {
+              Dir f;
+              Put(f.f.session, std::string(kScanChunk - shift, 'x') + "[crash] SIGABRT\n");
+              Put(f.f.marker, "");
+              CHECK(HandlePrevious(f.f) == Previous::kPromoted);
+            }
+            Dir big;
+            Put(big.f.session, std::string(3 * kScanChunk + 5, 'x') + "[state] fps 30\n");
+            Put(big.f.marker, "");
+            CHECK(HandlePrevious(big.f) == Previous::kPromoted);
+          }
+
+          // ---- An empty or a missing session ----
+
+          static void TestEmptyOrMissing() {
+            Dir a;  // nothing at all
+            CHECK(HandlePrevious(a.f) == Previous::kNone);
+            Put(a.f.marker, "");  // a marker and no session
+            CHECK(HandlePrevious(a.f) == Previous::kNone && !Has(a.f.crash));
+
+            Dir b;  // an empty session, a marker
+            Put(b.f.session, "");
+            Put(b.f.marker, "");
+            Put(b.f.crash, std::string(kStart) + kCrash);
+            const std::string keep = Get(b.f.crash);
+            CHECK(HandlePrevious(b.f) == Previous::kUninformative);
+            CHECK(Get(b.f.crash) == keep && !Has(b.f.crash1));
+
+            Dir c;  // the folder is gone: nothing breaks, and the run starts without a log
+            const std::string gone = c.path + "/nowhere";
+            Files f{gone + "/session.log", gone + "/crash.log", gone + "/crash.1.log", gone + "/running"};
+            CHECK(HandlePrevious(f) == Previous::kNone);
+            const Run r = BeginRun(f);
+            CHECK(r.fd < 0);
+          }
+
+          // ---- An existing crash.log is kept ----
+
+          static void TestKeepsCrashLog() {
+            Dir d;
+            const std::string old = std::string("[start] run 1\n") + kState + kCrash;
+            Put(d.f.crash, old);
+            Put(d.f.session, std::string("[start] run 2\n") + kState);
+            Put(d.f.marker, "");
+            CHECK(HandlePrevious(d.f) == Previous::kPromoted);
+            CHECK(Get(d.f.crash1) == old);  // the crash.log before it
+            CHECK(Get(d.f.crash) == std::string("[start] run 2\n") + kState);
+
+            // A crash.log that says nothing (empty, or "[start]" only, as the old code made) is replaced and does not
+            // push a crash.1.log that says something out.
+            Dir e;
+            Put(e.f.crash1, old);
+            Put(e.f.crash, kStart);
+            Put(e.f.session, std::string(kStart) + kState);
+            Put(e.f.marker, "");
+            CHECK(HandlePrevious(e.f) == Previous::kPromoted);
+            CHECK(Get(e.f.crash1) == old);
+            CHECK(Get(e.f.crash) == std::string(kStart) + kState);
+
+            Dir g;
+            Put(g.f.crash1, old);
+            Put(g.f.crash, "");
+            Put(g.f.session, std::string(kStart) + kCrash);
+            Put(g.f.marker, "");
+            CHECK(HandlePrevious(g.f) == Previous::kPromoted && Get(g.f.crash1) == old);
+          }
+
+          // ---- A rename that fails ----
+
+          static const char* g_failTo = nullptr;  // the target a rename is refused for
+          static int g_failCalls = 0;   // the refusals so far
+          static int g_failLimit = 99;  // the refusals there will be
+          static int FailingRename(const char* from, const char* to) {
+            if (g_failTo && g_failCalls < g_failLimit && std::string(to).find(g_failTo) != std::string::npos) {
+              g_failCalls++;
+              errno = EACCES;
+              return -1;
+            }
+            return ::rename(from, to);
+          }
+
+          static void TestFailedRename() {
+            const std::string old = std::string("[start] run 1\n") + kState + kCrash;
+            const std::string fresh = std::string("[start] run 2\n") + kState;
+
+            // The session cannot become crash.log: the crash.log before it is back where it was, the session is whole.
+            {
+              Dir d;
+              Put(d.f.crash, old);
+              Put(d.f.session, fresh);
+              Put(d.f.marker, "");
+              g_failTo = "/crash.log";
+              g_failCalls = 0;
+              g_failLimit = 1;  // (only the move is refused; the restore goes through)
+              CHECK(HandlePrevious(d.f, FailingRename) == Previous::kStuck);
+              g_failTo = nullptr;
+              g_failLimit = 99;
+              CHECK(Get(d.f.session) == fresh);
+              CHECK(Get(d.f.crash) == old && !Has(d.f.crash1));
+            }
+
+            // The same, and the restore is refused too: the old crash.log is not lost, it is crash.1.log.
+            {
+              Dir d;
+              Put(d.f.crash, old);
+              Put(d.f.session, fresh);
+              Put(d.f.marker, "");
+              g_failTo = "/crash.log";
+              g_failCalls = 0;
+              CHECK(HandlePrevious(d.f, FailingRename) == Previous::kStuck);
+              g_failTo = nullptr;
+              CHECK(Get(d.f.session) == fresh);
+              CHECK(Get(d.f.crash1) == old);
+              CHECK(g_failCalls == 2);  // the move and the restore were both tried
+            }
+
+            // The crash.log cannot be kept as crash.1.log: nothing is changed at all.
+            {
+              Dir d;
+              Put(d.f.crash, old);
+              Put(d.f.session, fresh);
+              Put(d.f.marker, "");
+              g_failTo = "crash.1.log";
+              CHECK(HandlePrevious(d.f, FailingRename) == Previous::kStuck);
+              g_failTo = nullptr;
+              CHECK(Get(d.f.crash) == old && Get(d.f.session) == fresh && !Has(d.f.crash1));
+            }
+
+            // No crash.log yet, and the session cannot become one: it stays whole.
+            {
+              Dir d;
+              Put(d.f.session, fresh);
+              Put(d.f.marker, "");
+              g_failTo = "/crash.log";
+              CHECK(HandlePrevious(d.f, FailingRename) == Previous::kStuck);
+              g_failTo = nullptr;
+              CHECK(Get(d.f.session) == fresh && !Has(d.f.crash));
+            }
+
+            // A run begun after a failure does not cut the session: it writes after it, and the next run can still keep both.
+            {
+              Dir d;
+              Put(d.f.crash, old);
+              Put(d.f.session, fresh);
+              Put(d.f.marker, "");
+              g_failTo = "/crash.log";
+              int fd = -1;
+              const Previous p = Launch(d, "[start] run 3\n", kSwiped, FailingRename, &fd);
+              g_failTo = nullptr;
+              CHECK(p == Previous::kStuck);
+              CHECK(Get(d.f.session) == fresh + "[start] run 3\n");
+              close(fd);
+              // the next start, the rename working: everything is kept
+              CHECK(HandlePrevious(d.f) == Previous::kPromoted);
+              CHECK(Get(d.f.crash) == fresh + "[start] run 3\n");
+              CHECK(Get(d.f.crash1) == old);
+            }
+          }
+
+          // ---- Normal cleanup ----
+
+          static void TestNormalEnd() {
+            Dir d;
+            const Run r = BeginRun(d.f);
+            CHECK(r.fd >= 0 && Has(d.f.marker));
+            const std::string s = std::string(kStart) + kState;
+            CHECK(write(r.fd, s.data(), s.size()) == ssize_t(s.size()));
+            FinishNormally(r.fd, d.f.marker.c_str());
+            close(r.fd);
+            CHECK(!Has(d.f.marker));
+            CHECK(Get(d.f.session).find("[exit]") != std::string::npos);
+            CHECK(HandlePrevious(d.f) == Previous::kNormal);  // no false crash report
+            CHECK(!Has(d.f.crash));
+            FinishNormally(-1, d.f.marker.c_str());  // (no log open: only the marker, and no fault)
+          }
+
+          // ---- Repeated launches ----
+
+          static void TestRepeatedLaunches() {
+            Dir d;
+            const std::string run1 = std::string("[start] run 1\n") + kState + kCrash;
+            const std::string run3 = std::string("[start] run 3\n") + kState;
+            const std::string run5 = std::string("[start] run 5\n") + kState;
+
+            // (Each Launch returns what it found of the run before it.)
+            CHECK(Launch(d, run1, kSwiped) == Previous::kNone);                                 // run 1: the game runs, is closed
+            CHECK(Launch(d, "[start] run 2\n", kSwiped) == Previous::kPromoted);                // run 2: finds run 1 -> crash.log; a launcher only, swiped
+            CHECK(Get(d.f.crash) == run1);
+            CHECK(Launch(d, "[start] run 3 launcher\n", kSwiped) == Previous::kUninformative);  // run 3: finds run 2 (says nothing); a launcher only again
+            CHECK(Get(d.f.crash) == run1);                                                      // the real log survived two launcher-only runs
+            CHECK(Launch(d, run3, kSwiped) == Previous::kUninformative);                        // run 4: finds run 3; the game runs, is closed
+            CHECK(Launch(d, "[start] run 5\n", kNormal) == Previous::kPromoted);                // run 5: finds run 4 -> crash.log; a launcher, a normal end
+            CHECK(Get(d.f.crash) == run3 && Get(d.f.crash1) == run1);
+            CHECK(Launch(d, run5, kNormal) == Previous::kNormal);                               // run 6: finds run 5 (normal end); the game, a normal end
+            CHECK(Launch(d, "[start] run 7\n", kSwiped) == Previous::kNormal);                  // run 7: finds run 6 (normal end)
+            CHECK(Get(d.f.crash) == run3 && Get(d.f.crash1) == run1);                           // a normal end makes no crash log
+            CHECK(Launch(d, "[start] run 8\n", kSwiped) == Previous::kUninformative);           // run 8: finds run 7 (says nothing)
+            CHECK(Get(d.f.crash) == run3 && Get(d.f.crash1) == run1);
+          }
+
+          int main() {
+            TestOnlyStart();
+            TestState();
+            TestCrash();
+            TestEmptyOrMissing();
+            TestKeepsCrashLog();
+            TestFailedRename();
+            TestNormalEnd();
+            TestRepeatedLaunches();
+            std::printf("%d checks, %d failed\n", g_run, g_fail);
+            return g_fail ? 1 : 0;
+          }
+          IB_TEST2_END
+          clang++ -std=c++20 -Isrc "$RUNNER_TEMP/touch_tests/crash_log_test.cpp" -o "$RUNNER_TEMP/touch_tests/crash_run"
+          "$RUNNER_TEMP/touch_tests/crash_run"
 
       - name: Lifter (Mac build, first pass)
         working-directory: lpm
