@@ -131,6 +131,107 @@ jobs:
           sed -i '' 's/sc\.reactiveMaskTextureUsage/sc.reactiveTextureUsage/' "$f"
           ! grep -n 'reactiveMaskTextureUsage' "$f"
 
+      - name: Check the runtime still prints the exit lines the crash log reads
+        working-directory: lpm
+        run: |
+          # exit_record.h tells how a run ended from lines the x86recomp runtime prints just before it leaves
+          # (the game exits through _Exit, so no hook runs). If the pinned source stops printing one of them
+          # exactly so, every run would read as "no exit record": fail here, not on a device.
+          mkdir -p "$RUNNER_TEMP/exit_check"
+          cat > "$RUNNER_TEMP/exit_check/check_exit_formats.sh" <<'IB_CHK_END'
+          #!/bin/bash
+          # The way a run ended is read from the lines the x86recomp runtime prints on its way out (exit_record.h).
+          # If an upstream change renames one of them, the reader would see no exit and say Unknown for every run.
+          # This checks, in the runtime source about to be built, that each line is still printed as exit_record.h expects.
+          # Usage: check_exit_formats.sh <path to x86recomp/src/runtime>
+          set -u
+          root="${1:-}"
+          [ -d "$root" ] || { echo "check_exit_formats: not a directory: '$root'" >&2; exit 2; }
+
+          fail=0
+          # check <file under root> <exact format string as written in the source, quotes included> <what exit_record.h does with it>
+          check() {
+            if [ ! -f "$root/$1" ]; then
+              echo "MISSING FILE  $1 (expected to contain $2: $3)" >&2
+              fail=1
+            elif ! grep -qF -- "$2" "$root/$1"; then
+              echo "MISSING FORMAT  $2 not found in $1 ($3)" >&2
+              fail=1
+            else
+              echo "ok  $1  $2"
+            fi
+          }
+
+          check hle/kernel32.cpp '"ExitProcess(%u)\n"'                 'ExitProcess: a quit when the code is 0'
+          check hle/kernel32.cpp '"TerminateProcess(self, %u)\n"'      'TerminateProcess(self): never a quit by itself'
+          check hle/ucrt.cpp     '"exit(%d)\n"'                        'the guest CRT exit'
+          check log.cpp          '"FATAL: %s\n"'                       'FatalF: always abnormal'
+          check dispatch.cpp     '"FATAL: %s\n"'                       'FatalReport: always abnormal'
+
+          if [ "$fail" -ne 0 ]; then
+            echo "check_exit_formats: the runtime no longer prints an exit line exit_record.h reads." >&2
+            echo "Update exit_record.h (ExitScanner) and its tests to the new text, then this check." >&2
+            exit 1
+          fi
+          echo "check_exit_formats: all exit formats present"
+          IB_CHK_END
+          cat > "$RUNNER_TEMP/exit_check/check_exit_formats_test.sh" <<'IB_CHK2_END'
+          #!/bin/bash
+          # Tests check_exit_formats.sh against small made-up source trees (no upstream needed).
+          # Usage: check_exit_formats_test.sh <path to check_exit_formats.sh>
+          set -u
+          chk="${1:?usage: check_exit_formats_test.sh <check_exit_formats.sh>}"
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          n=0; bad=0
+          ok() { n=$((n+1)); if [ "$1" = 0 ]; then :; else bad=$((bad+1)); echo "FAIL: $2"; fi; }
+
+          mk() {  # mk <dir>: a tree that has every format
+            mkdir -p "$1/hle"
+            printf '%s\n' '  std::fprintf(stderr, "ExitProcess(%u)\n", code);' \
+                          '  std::fprintf(stderr, "TerminateProcess(self, %u)\n", uint32_t(Arg(c, 1)));' > "$1/hle/kernel32.cpp"
+            printf '%s\n' '  std::fprintf(stderr, "exit(%d)\n", int32_t(code));' > "$1/hle/ucrt.cpp"
+            printf '%s\n' '  std::fprintf(stderr, "FATAL: %s\n", msg);' > "$1/log.cpp"
+            printf '%s\n' '  std::fprintf(stderr, "FATAL: %s\n", msg);' > "$1/dispatch.cpp"
+          }
+          run() { out="$(bash "$chk" "$1" 2>&1)"; rc=$?; }
+
+          mk "$tmp/good"; run "$tmp/good"
+          ok $([ $rc = 0 ] && echo 0 || echo 1) "complete tree passes (rc=$rc)"
+          case "$out" in *"all exit formats present"*) ok 0 x;; *) ok 1 "no success line";; esac
+
+          # One format gone from its file: fails, and says which.
+          brk() {  # brk <name> <file> <sed-pattern> <text that must be in the message>
+            mk "$tmp/$1"; sed -i.bak "$3" "$tmp/$1/$2"; rm -f "$tmp/$1/$2.bak"; run "$tmp/$1"
+            ok $([ $rc = 1 ] && echo 0 || echo 1) "$1: fails (rc=$rc)"
+            case "$out" in *"$4"*) ok 0 x;; *) ok 1 "$1: message does not name $4: $out";; esac
+          }
+          brk exitprocess  hle/kernel32.cpp 's/ExitProcess(%u)/ExitProcess %u/'          'ExitProcess(%u)'
+          brk terminate    hle/kernel32.cpp 's/TerminateProcess(self, %u)/Terminate(%u)/' 'TerminateProcess(self, %u)'
+          brk crtexit      hle/ucrt.cpp     's/exit(%d)/quit(%d)/'                        'exit(%d)'
+          brk fatal_log    log.cpp          's/FATAL: %s/Fatal: %s/'                      'log.cpp'
+          brk fatal_disp   dispatch.cpp     's/FATAL: %s/ERROR: %s/'                      'dispatch.cpp'
+
+          # A missing file fails and is named.
+          mk "$tmp/nofile"; rm "$tmp/nofile/hle/ucrt.cpp"; run "$tmp/nofile"
+          ok $([ $rc = 1 ] && echo 0 || echo 1) "missing file fails (rc=$rc)"
+          case "$out" in *"MISSING FILE  hle/ucrt.cpp"*) ok 0 x;; *) ok 1 "missing file not named: $out";; esac
+
+          # Several missing at once: all are reported.
+          mk "$tmp/many"; sed -i.bak 's/FATAL: %s/X/' "$tmp/many/log.cpp" "$tmp/many/dispatch.cpp"; rm -f "$tmp/many"/*.bak
+          run "$tmp/many"
+          case "$out" in *log.cpp*dispatch.cpp*) ok 0 x;; *) ok 1 "not all missing reported: $out";; esac
+
+          # A wrong argument is an error of its own (rc 2), not a pass.
+          run "$tmp/does-not-exist"
+          ok $([ $rc = 2 ] && echo 0 || echo 1) "bad directory gives rc 2 (rc=$rc)"
+
+          echo "$n checks, $bad failed"
+          [ "$bad" = 0 ]
+          IB_CHK2_END
+          bash "$RUNNER_TEMP/exit_check/check_exit_formats_test.sh" "$RUNNER_TEMP/exit_check/check_exit_formats.sh"
+          bash "$RUNNER_TEMP/exit_check/check_exit_formats.sh" vendor/x86recomp/src/runtime
+
       - name: Touch controls (keyboard + mouse, Xbox 360), readout and crash logs
         if: ${{ inputs.input_bridge }}
         working-directory: lpm
@@ -143,7 +244,8 @@ jobs:
           #   Never both. Edited in game with the gear at the top.
           # Adds a "Touch controls" and a "Crash logs" section to the launcher (Documents/Logs holds
           # session.log and, after a bad exit that left something to read, crash.log; the one before
-          # it is crash.1.log).
+          # it is crash.1.log). A normal quit (ExitProcess(0), exit(0)) makes no crash.log: the game
+          # leaves through _Exit, so how a run ended is read from the line the runtime prints (exit_record.h).
           # Refuses to run if upstream changed the two files it replaces or edits: use the
           # default "ref" (the commit this was written against), or untick "input_bridge".
           echo "43980d6a5aaa3ea91872c4d6b621e5d361bf544c9cef2fe9b9f1599bc8c284a0  src/touch_ios.mm" | shasum -a 256 -c -
@@ -2108,6 +2210,318 @@ jobs:
             g_hookCount.store(n + 1);
           }
           IB_FILE_END
+          cat > src/exit_record.h <<'IB_FILE_END'
+          // How a run ended, read from its log: structured records ("[tag] v=1 key=value ...") and the lines the
+          // runtime already prints on its way out. Plain C++ (no UIKit, no files), so it is tested on the runner
+          // (exit_record_test.cpp). Used by crash_rotate.h, which reads a log file through it.
+          //
+          // Why the log and not a hook: the game leaves through _Exit / _exit, which run no atexit hook. Every one of
+          // those paths prints a line to stderr first, and stderr is session.log (crash_log.h):
+          //
+          //   ExitProcess(N)             kernel32 ExitProcess           _Exit(N)
+          //   TerminateProcess(self, N)  kernel32 TerminateProcess      _Exit(N)
+          //   exit(N)                    the guest CRT's exit           _Exit(N)
+          //   FATAL: ...                 FatalF, a fault the runtime cannot go on from   _Exit(3) / _exit(4)
+          //
+          // and the host's own exit() runs crash_log.h's hook, which writes "[exit] v=1 via=atexit".
+          //
+          // An exit code is never proof by itself. Normal needs code 0 from a way out that is a quit, and no sign of a
+          // crash anywhere in the log. A process that vanished (swiped away, killed by the system, power) leaves no
+          // exit record at all: Unknown.
+          //
+          // Only an explicit exit record in the log makes a run Normal. Whether the "running" marker file exists is not
+          // evidence either way (it can fail to be made or removed), so nothing here reads it.
+          #pragma once
+
+          #include <charconv>
+          #include <cstdint>
+          #include <initializer_list>
+          #include <optional>
+          #include <string>
+          #include <string_view>
+          #include <utility>
+          #include <vector>
+
+          namespace lpmlog {
+
+          // ---- Structured records ----
+
+          constexpr int kRecordVersion = 1;
+
+          // "[tag] v=1 key=value key=value". Keys and values hold no spaces. A line that has a tag but no "v=" is free
+          // text after the tag (the old "[state] fps 58, ..." and "[crash] SIGABRT ..." lines): version 0.
+          struct Record {
+            std::string tag;
+            int version = 0;
+            std::vector<std::pair<std::string, std::string>> fields;
+
+            const std::string* Get(std::string_view key) const {
+              for (const auto& kv : fields)
+                if (kv.first == key) return &kv.second;
+              return nullptr;
+            }
+          };
+
+          inline bool IsKeyChar(char c) { return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_'; }
+
+          inline std::string CleanValue(std::string_view v) {
+            std::string out;
+            for (char c : v) out += (c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '=' || (unsigned char)c < 32) ? '_' : c;
+            return out.empty() ? std::string("-") : out;
+          }
+
+          // One record, with no newline (the writer puts one before it, so it starts a line, and one after).
+          inline std::string FormatRecord(std::string_view tag, std::initializer_list<std::pair<std::string_view, std::string_view>> fields) {
+            std::string s = "[" + std::string(tag) + "] v=" + std::to_string(kRecordVersion);
+            for (const auto& kv : fields) {
+              s += ' ';
+              s += kv.first;
+              s += '=';
+              s += CleanValue(kv.second);
+            }
+            return s;
+          }
+
+          // A line that starts with "[tag]" (spaces before it are allowed): its tag and, after it, its key=value words.
+          // False for any other line. Words without "=" (free text) are skipped.
+          inline bool ParseRecord(std::string_view line, Record* out) {
+            size_t i = 0;
+            while (i < line.size() && (line[i] == ' ' || line[i] == '\t')) i++;
+            if (i >= line.size() || line[i] != '[') return false;
+            const size_t close = line.find(']', i);
+            if (close == std::string_view::npos || close == i + 1) return false;
+            const std::string_view tag = line.substr(i + 1, close - i - 1);
+            for (char c : tag)
+              if (!IsKeyChar(c)) return false;
+            Record r;
+            r.tag = std::string(tag);
+            size_t p = close + 1;
+            while (p < line.size()) {
+              while (p < line.size() && (line[p] == ' ' || line[p] == '\t')) p++;
+              size_t e = p;
+              while (e < line.size() && line[e] != ' ' && line[e] != '\t') e++;
+              const std::string_view word = line.substr(p, e - p);
+              p = e;
+              const size_t eq = word.find('=');
+              if (eq == std::string_view::npos || eq == 0) continue;
+              const std::string_view key = word.substr(0, eq);
+              bool ok = true;
+              for (char c : key) ok = ok && IsKeyChar(c);
+              if (!ok) continue;
+              const std::string_view value = word.substr(eq + 1);
+              if (key == "v") {
+                int v = 0;
+                const auto res = std::from_chars(value.data(), value.data() + value.size(), v);
+                if (res.ec == std::errc() && res.ptr == value.data() + value.size() && v > 0) r.version = v;
+                continue;
+              }
+              r.fields.emplace_back(std::string(key), std::string(value));
+            }
+            *out = std::move(r);
+            return true;
+          }
+
+          // ---- How a run ended ----
+
+          enum class Verdict { kNormal, kAbnormal, kUnknown };
+          enum class Via { kNone, kExitProcess, kTerminateProcess, kCrtExit, kHostExit };
+          enum class Reason {
+            kCleanExit,         // a quit (ExitProcess, exit, or the host's explicit [exit] record) with code 0
+            kCrashRecord,       // "[crash]": a signal or an uncaught exception
+            kFatalRecord,       // "FATAL:": the runtime stopped on an error it cannot go on from
+            kNonzeroCode,       // it left with a code other than 0
+            kTerminateZero,     // TerminateProcess(self, 0): a process ending itself is not a quit
+            kNoExitRecord,      // the log holds no exit record: the process vanished, or the record was never written
+          };
+
+          inline const char* VerdictName(Verdict v) { return v == Verdict::kNormal ? "normal" : v == Verdict::kAbnormal ? "abnormal" : "unknown"; }
+          inline const char* ViaName(Via v) {
+            switch (v) {
+              case Via::kExitProcess: return "ExitProcess";
+              case Via::kTerminateProcess: return "TerminateProcess";
+              case Via::kCrtExit: return "exit";
+              case Via::kHostExit: return "atexit";
+              default: return "none";
+            }
+          }
+          inline const char* ReasonName(Reason r) {
+            switch (r) {
+              case Reason::kCleanExit: return "clean-exit";
+              case Reason::kCrashRecord: return "crash-record";
+              case Reason::kFatalRecord: return "fatal-record";
+              case Reason::kNonzeroCode: return "nonzero-exit-code";
+              case Reason::kTerminateZero: return "terminate-process-code-0";
+              default: return "no-exit-record";
+            }
+          }
+
+          struct ExitInfo {
+            Verdict verdict = Verdict::kUnknown;
+            Via via = Via::kNone;
+            std::optional<int64_t> code;  // the code the exit line gave (ExitProcess: 0..2^32-1, exit: signed); none if it gave none
+            Reason reason = Reason::kNoExitRecord;
+            bool crash = false;  // a "[crash]" in the log
+            bool fatal = false;  // a "FATAL:" in the log
+            bool state = false;  // a "[state]" in the log: the game was running
+            std::string life;    // the last "[life]" event ("active", "background", ...), or empty
+
+            // Worth keeping as crash.log: the run ended badly and says so, or it vanished while the game ran.
+            bool Keep() const { return verdict == Verdict::kAbnormal || (verdict == Verdict::kUnknown && state); }
+            // The log says something about what happened (to tell a crash.log that is worth keeping from an empty one).
+            bool Meaningful() const { return crash || fatal || state || verdict == Verdict::kAbnormal; }
+
+            // The record the next run writes about this one.
+            std::string ToRecord(const char* kept) const {
+              const std::string c = code ? std::to_string(*code) : std::string("unknown");
+              return FormatRecord("prev", {{"verdict", VerdictName(verdict)}, {"via", ViaName(via)}, {"code", c}, {"reason", ReasonName(reason)},
+                                           {"life", life.empty() ? std::string_view("none") : std::string_view(life)}, {"kept", kept}});
+            }
+          };
+
+          // Reads a log a line at a time (in the order written) and says how the run ended. A log can hold more than
+          // one run (a run begun after one that could not be moved to crash.log is written after it: crash_rotate.h);
+          // each "[start]" line begins one, and the worst of them is what is reported, so a run worth keeping is not
+          // hidden by a normal one after it.
+          class ExitScanner {
+           public:
+            void FeedLine(std::string_view line) {
+              while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) line.remove_suffix(1);
+              if (line.find("[start] ") != std::string_view::npos) CloseRun();  // (the line is not evidence itself)
+              // What says a run went wrong is looked for anywhere in a line (a line glued to unfinished output still counts:
+              // a false alarm only keeps a log, a miss loses one).
+              if (line.find("[crash]") != std::string_view::npos) cur_.crash = cur_.seen = true;
+              if (line.find("[state]") != std::string_view::npos) cur_.state = cur_.seen = true;
+              if (line.find("FATAL:") != std::string_view::npos) cur_.fatal = cur_.seen = true;
+              // What says a run ended well must start its line.
+              Record r;
+              if (!line.empty() && line.find('[') != std::string_view::npos && ParseRecord(line, &r)) {
+                if (r.tag == "exit") {
+                  // "[exit] v=1 via=atexit" (and the first version's free text, "[exit] the game ended the normal way")
+                  std::optional<int64_t> code;
+                  if (const std::string* c = r.Get("code")) code = ParseInt(*c);
+                  SetExit(Via::kHostExit, code);
+                  return;
+                }
+                if (r.tag == "life") {
+                  if (const std::string* e = r.Get("event")) cur_.life = *e;
+                  cur_.seen = true;
+                  return;
+                }
+              }
+              // The runtime's own lines.
+              size_t p = line.find("ExitProcess(");
+              if (p != std::string_view::npos) {
+                std::optional<int64_t> v = Number(line, p + 12);
+                if (v) SetExit(Via::kExitProcess, v);
+              }
+              p = line.find("TerminateProcess(self, ");
+              if (p != std::string_view::npos) {
+                std::optional<int64_t> v = Number(line, p + 23);
+                if (v) SetExit(Via::kTerminateProcess, v);
+              }
+              if (line.substr(0, 5) == "exit(") {
+                std::optional<int64_t> v = Number(line, 5);
+                if (v) SetExit(Via::kCrtExit, v);
+              }
+            }
+
+            // How the log read so far ended. Only the log decides: an explicit exit record is what makes a run Normal.
+            ExitInfo Result() const {
+              const ExitInfo last = Classify(cur_);
+              if (have_worst_ && Rank(worst_) > Rank(last)) return worst_;
+              return last;
+            }
+
+           private:
+            // One run's evidence.
+            struct Run {
+              bool crash = false, state = false, fatal = false;
+              bool nonzero = false;  // an exit with a code other than 0 (any, not only the last)
+              bool seen = false;     // anything at all
+              Via via = Via::kNone;
+              std::optional<int64_t> code;
+              std::string life;
+            };
+
+            static int Rank(const ExitInfo& e) {
+              if (e.verdict == Verdict::kAbnormal) return 3;
+              if (e.verdict == Verdict::kUnknown) return e.state ? 2 : 1;
+              return 0;
+            }
+
+            static ExitInfo Classify(const Run& r) {
+              ExitInfo e;
+              e.via = r.via;
+              e.code = r.code;
+              e.crash = r.crash;
+              e.fatal = r.fatal;
+              e.state = r.state;
+              e.life = r.life;
+              if (r.crash || r.fatal) {  // a sign of a crash wins over any exit, whatever its code (an ExitProcess(0) after it too)
+                e.verdict = Verdict::kAbnormal;
+                e.reason = r.crash ? Reason::kCrashRecord : Reason::kFatalRecord;
+              } else if (r.nonzero) {
+                e.verdict = Verdict::kAbnormal;
+                e.reason = Reason::kNonzeroCode;
+              } else if (r.via != Via::kNone) {
+                if (r.via == Via::kTerminateProcess) {  // code 0, but this is a process ending itself, not a quit
+                  e.verdict = Verdict::kUnknown;
+                  e.reason = Reason::kTerminateZero;
+                } else {
+                  e.verdict = Verdict::kNormal;
+                  e.reason = Reason::kCleanExit;
+                }
+              } else {
+                // No exit record at all is not proof of a clean exit, whatever else is or is not on disk: only an
+                // explicit exit record (handled above) proves one.
+                e.verdict = Verdict::kUnknown;
+                e.reason = Reason::kNoExitRecord;
+              }
+              return e;
+            }
+
+            // The run so far is over (another begins). It ended some way, and not by the host's hook: with no exit line
+            // it vanished.
+            void CloseRun() {
+              if (!cur_.seen) return;
+              const ExitInfo e = Classify(cur_);
+              if (!have_worst_ || Rank(e) >= Rank(worst_)) worst_ = e;
+              have_worst_ = true;
+              cur_ = Run();
+            }
+
+            static std::optional<int64_t> ParseInt(const std::string& s) {
+              int64_t v = 0;
+              const auto res = std::from_chars(s.data(), s.data() + s.size(), v);
+              if (res.ec != std::errc() || res.ptr != s.data() + s.size()) return std::nullopt;
+              return v;
+            }
+
+            // "123)" or "-1)": the number at `at`, and the ")" after it.
+            static std::optional<int64_t> Number(std::string_view line, size_t at) {
+              if (at >= line.size()) return std::nullopt;
+              int64_t v = 0;
+              const auto res = std::from_chars(line.data() + at, line.data() + line.size(), v);
+              if (res.ec != std::errc()) return std::nullopt;
+              const size_t end = size_t(res.ptr - line.data());
+              if (end >= line.size() || line[end] != ')') return std::nullopt;  // (cut short: not a record of a code)
+              return v;
+            }
+
+            void SetExit(Via via, std::optional<int64_t> code) {
+              cur_.via = via;
+              cur_.code = code;
+              cur_.seen = true;
+              if (code && *code != 0) cur_.nonzero = true;
+            }
+
+            Run cur_;
+            ExitInfo worst_;
+            bool have_worst_ = false;
+          };
+
+          }  // namespace lpmlog
+          IB_FILE_END
           cat > src/crash_rotate.h <<'IB_FILE_END'
           // What becomes of the last run's session log when the app starts: kept as crash.log if the run left
           // evidence of a crash, dropped if it left none. Plain C++ and POSIX (no UIKit), so it is tested on the
@@ -2116,13 +2530,15 @@ jobs:
           //   session.log  the log of the run (written by crash_log.h)
           //   crash.log    the log of the last run that ended badly and said something
           //   crash.1.log  the crash.log before that one
-          //   running      a marker that exists from the start of a run until it ends the normal way
+          //   running      a marker file, made at the start of a run and removed by the host's exit hook. It is not
+          //                read: whether it exists says nothing of how the run ended (it may fail to be made or removed)
           //
-          // A run is kept as crash.log when its log holds "[crash]" (a signal, an uncaught exception), or when the
-          // marker was left (the run did not end the normal way) and the log holds "[state]" (the game was running:
-          // the system closed it for memory, it was swiped away). A log of only "[start]" (a launcher opened and
-          // closed) says nothing, so it never replaces a crash.log. A log that ends with "[exit]" ended the normal
-          // way even if the marker could not be removed.
+          // How the run ended is read from its log alone (exit_record.h): Normal, Abnormal or Unknown. Only an explicit
+          // exit record makes a run Normal. A run is kept as crash.log when it ended Abnormal (a "[crash]", a "FATAL:",
+          // an exit code other than 0), or Unknown (no reliable exit record) while the game ran ("[state]"). A run that
+          // ended Normal (ExitProcess(0), exit(0), the host's exit hook) is not kept, whatever else the log holds. A log
+          // of only "[start]" says nothing, so it never replaces a crash.log. The game leaves through _Exit, which runs
+          // no hook: its exit line in the log is what says so.
           #pragma once
 
           #include <fcntl.h>
@@ -2135,6 +2551,8 @@ jobs:
           #include <cstring>
           #include <string>
           #include <string_view>
+
+          #include "exit_record.h"
 
           namespace lpmlog {
 
@@ -2160,52 +2578,54 @@ jobs:
 
           constexpr size_t kScanChunk = 64 * 1024;
 
-          struct Scan {
-            bool crash = false;  // holds "[crash]"
-            bool state = false;  // holds "[state]"
-            bool exit = false;   // holds "[exit]"
-          };
+          // The longest line read whole (a log with none, binary say, is cut into lines of this size).
+          constexpr size_t kMaxLine = 4 * 1024 * 1024;
 
-          // One pass over a file. A marker cut by the end of a chunk is still found (the chunks overlap). A file that
-          // cannot be opened or read says nothing: what could be read is what counts.
-          inline Scan ScanFile(const char* path) {
-            Scan s;
+          // One pass over a log, a line at a time (a line cut by the end of a read is put together). A file that cannot
+          // be opened or read says nothing: what could be read is what counts.
+          inline ExitInfo ScanLog(const char* path) {
+            ExitScanner sc;
             const int fd = open(path, O_RDONLY);
-            if (fd < 0) return s;
-            constexpr size_t kKeep = 7;  // the longest marker, "[crash]", less one
-            std::string buf;
-            buf.resize(kKeep + kScanChunk);
-            size_t carry = 0;
+            if (fd < 0) return sc.Result();
+            std::string buf(kScanChunk, '\0');
+            std::string line;
             for (;;) {
-              const ssize_t n = read(fd, &buf[carry], kScanChunk);
+              const ssize_t n = read(fd, &buf[0], kScanChunk);
               if (n < 0 && errno == EINTR) continue;
               if (n <= 0) break;
-              const std::string_view v(buf.data(), carry + size_t(n));
-              s.crash = s.crash || v.find("[crash]") != std::string_view::npos;
-              s.state = s.state || v.find("[state]") != std::string_view::npos;
-              s.exit = s.exit || v.find("[exit]") != std::string_view::npos;
-              carry = std::min(kKeep, v.size());
-              std::memmove(&buf[0], v.data() + v.size() - carry, carry);
+              size_t from = 0;
+              for (size_t i = 0; i < size_t(n); i++) {
+                if (buf[i] != '\n') continue;
+                line.append(buf, from, i - from);
+                sc.FeedLine(line);
+                line.clear();
+                from = i + 1;
+              }
+              line.append(buf, from, size_t(n) - from);
+              if (line.size() > kMaxLine) {
+                sc.FeedLine(line);
+                line.clear();
+              }
             }
+            if (!line.empty()) sc.FeedLine(line);
             close(fd);
-            return s;
+            return sc.Result();
           }
 
           // A log worth keeping: it says what happened.
-          inline bool HasEvidence(const char* path) {
-            const Scan s = ScanFile(path);
-            return s.crash || s.state;
-          }
+          inline bool HasEvidence(const char* path) { return ScanLog(path).Meaningful(); }
 
           // The log of the run before, at the start of a run. Nothing is cut here: the caller cuts session.log only when
           // this says it is safe (anything but kStuck). Every rename replaces its target whole or leaves it as it was; if
           // one fails, what was done is undone, or (the undo failing too) what was moved stays in crash.1.log.
-          inline Previous HandlePrevious(const Files& f, RenameFn rename_fn = ::rename) {
+          // `info`, if given, gets how the run ended.
+          inline Previous HandlePrevious(const Files& f, RenameFn rename_fn = ::rename, ExitInfo* info = nullptr) {
+            if (info) *info = ExitInfo();
             if (!FileExists(f.session.c_str())) return Previous::kNone;
-            const bool marker = FileExists(f.marker.c_str());
-            const Scan s = ScanFile(f.session.c_str());
-            const bool badEnd = marker && !s.exit;
-            if (!(s.crash || (badEnd && s.state))) return marker ? Previous::kUninformative : Previous::kNormal;
+            const ExitInfo e = ScanLog(f.session.c_str());
+            if (info) *info = e;
+            if (e.verdict == Verdict::kNormal) return Previous::kNormal;
+            if (!e.Keep()) return Previous::kUninformative;
 
             // A crash.log that says something is kept as crash.1.log; one that says nothing is simply replaced (it must
             // not push out the crash.1.log before it).
@@ -2223,14 +2643,15 @@ jobs:
 
           struct Run {
             Previous previous = Previous::kNone;
-            int fd = -1;  // session.log, open for this run; -1: it could not be
+            ExitInfo exit;  // how the run before ended
+            int fd = -1;    // session.log, open for this run; -1: it could not be
           };
 
           // The start of a run: the run before is dealt with, session.log is opened (cut, unless the run before could not
-          // be kept: then this run is written after it, so nothing is lost), and the marker is put.
+          // be kept: then this run is written after it, so nothing is lost), and the marker file is made (see the top).
           inline Run BeginRun(const Files& f, RenameFn rename_fn = ::rename) {
             Run r;
-            r.previous = HandlePrevious(f, rename_fn);
+            r.previous = HandlePrevious(f, rename_fn, &r.exit);
             const int flags = O_WRONLY | O_CREAT | O_APPEND | (r.previous == Previous::kStuck ? 0 : O_TRUNC);
             r.fd = open(f.session.c_str(), flags, 0644);
             if (r.fd < 0) return r;
@@ -2239,10 +2660,12 @@ jobs:
             return r;
           }
 
-          // The end of a run the normal way: said in the log, and the marker removed.
+          // The end of a run through the host's exit(): the explicit [exit] record is what says it ended the normal way;
+          // the marker file is removed as well but is not read. If the record is not written, the next launch finds no
+          // exit record and treats the run as Unknown.
           inline void FinishNormally(int fd, const char* marker) {
             if (fd >= 0) {
-              static const char kLine[] = "[exit] the game ended the normal way\n";
+              static const char kLine[] = "\n[exit] v=1 via=atexit code=unknown\n";
               const ssize_t n = write(fd, kLine, sizeof kLine - 1);
               (void)n;
             }
@@ -2260,8 +2683,9 @@ jobs:
           //                (it crashed, or the system closed it for memory, or it was swiped away while the game
           //                ran): the file to send. A run that only opened the launcher says nothing and never
           //                replaces it. The crash.log before it is kept as crash.1.log (crash_rotate.h says how).
-          //   running      a marker that exists while a run is on; a run that finds it at the start knows
-          //                the one before ended badly.
+          //   running      a marker file, made when a run starts and removed by the exit hook. It is not read: how
+          //                the one before ended is decided from its session.log alone (an explicit exit record
+          //                makes a run normal; the marker's presence or absence is not evidence).
           // Shared by launcher_ios.mm (the "Crash logs" section) and touch_ios.mm (the state line). The log
           // starts by itself when the app loads.
           #pragma once
@@ -2362,7 +2786,7 @@ jobs:
             Number(sig);
             Raw("\n");
             Backtrace();
-            // (The marker stays: the next run keeps this log as crash.log.)
+            // (The next run reads this log: its "[crash]" line is what makes it crash.log.)
             signal(sig, SIG_DFL);
             raise(sig);
           }
@@ -2415,6 +2839,8 @@ jobs:
             close(rd);
           }
 
+          // The host's exit(): the only way out that runs this. The game itself leaves through _Exit (ExitProcess and the
+          // others), and the line the runtime prints there is what exit_record.h reads.
           inline void OnExit() { FinishNormally(g_fd, g_marker); }
 
           // Once, early: this run's file, the one before kept if it ended badly, the handlers.
@@ -2449,6 +2875,11 @@ jobs:
               fprintf(stderr, "[start] the run before did not end the normal way, and its log could not be moved to crash.log: it is above, in this file\n");
             else if (Exists(g_crash))
               fprintf(stderr, "[start] crash.log is the log of an earlier run\n");
+            // How the run before ended (see exit_record.h): the game leaves through _Exit, so this is read from its log.
+            if (run.previous != Previous::kNone) {
+              const char* kept = run.previous == Previous::kPromoted ? "crash.log" : run.previous == Previous::kStuck ? "session.log" : "none";
+              fprintf(stderr, "%s\n", run.exit.ToRecord(kept).c_str());
+            }
             struct sigaction sa;
             memset(&sa, 0, sizeof sa);
             sa.sa_handler = OnSignal;
@@ -2650,7 +3081,7 @@ jobs:
           git status --short
           echo "input bridge: installed"
 
-      - name: Unit tests (touch controls model and crash log, no device)
+      - name: Unit tests (touch controls model, crash log and exit detection, no device)
         if: ${{ inputs.input_bridge }}
         working-directory: lpm
         run: |
@@ -3330,18 +3761,25 @@ jobs:
             CHECK(!Has(d.f.session));  // (moved, whole)
             CHECK(!Has(d.f.crash1));   // (there was no crash.log to keep)
 
-            // [state] with no marker: the run ended the normal way (its marker was removed): not a crash.
+            // [state] with no marker and no exit record: marker absence is not proof of a normal exit.
             Dir e;
             Put(e.f.session, std::string(kStart) + kState);
-            CHECK(HandlePrevious(e.f) == Previous::kNormal);
-            CHECK(!Has(e.f.crash));
+            CHECK(HandlePrevious(e.f) == Previous::kPromoted);
+            CHECK(Get(e.f.crash) == std::string(kStart) + kState);
 
-            // [state], a marker that could not be removed, but "[exit]": it ended the normal way.
+            // An explicit host [exit] record proves a normal end even if the marker remains.
+            // The first version's free-text line is still read.
             Dir g;
             Put(g.f.session, std::string(kStart) + kState + "[exit] the game ended the normal way\n");
             Put(g.f.marker, "");
-            CHECK(HandlePrevious(g.f) == Previous::kUninformative);
+            CHECK(HandlePrevious(g.f) == Previous::kNormal);
             CHECK(!Has(g.f.crash));
+
+            // The same is true when the marker is absent: the record, not the marker, is the evidence.
+            Dir h;
+            Put(h.f.session, std::string(kStart) + kState + "[exit] v=1 via=atexit code=unknown\n");
+            CHECK(HandlePrevious(h.f) == Previous::kNormal);
+            CHECK(!Has(h.f.crash));
           }
 
           // ---- A session with [crash] ----
@@ -3565,6 +4003,124 @@ jobs:
             CHECK(Get(d.f.crash) == run3 && Get(d.f.crash1) == run1);                           // a normal end makes no crash log
             CHECK(Launch(d, "[start] run 8\n", kSwiped) == Previous::kUninformative);           // run 8: finds run 7 (says nothing)
             CHECK(Get(d.f.crash) == run3 && Get(d.f.crash1) == run1);
+
+            // A missing marker without an explicit [exit] record is not a clean exit.
+            // Preserve a game-running session, but do not retain an uninformative launcher-only session.
+            Dir missingMarker;
+            Put(missingMarker.f.session, std::string(kStart) + kState);
+            CHECK(HandlePrevious(missingMarker.f) == Previous::kPromoted);
+            CHECK(Get(missingMarker.f.crash) == std::string(kStart) + kState);
+            Dir launcherOnly;
+            Put(launcherOnly.f.session, kStart);
+            CHECK(HandlePrevious(launcherOnly.f) == Previous::kUninformative);
+          }
+
+          // ---- The ways the game leaves (it runs no exit hook: the runtime's line in the log says how) ----
+
+          static void TestExitPaths() {
+            const std::string old = std::string("[start] run 1\n") + kState + kCrash;
+            struct Case {
+              const char* tail;       // what the runtime printed on its way out
+              Previous expect;        // what the next start does with that log
+              Verdict verdict;
+            };
+            const Case cases[] = {
+                {"ExitProcess(0)\n", Previous::kNormal, Verdict::kNormal},               // the menu's quit
+                {"exit(0)\n", Previous::kNormal, Verdict::kNormal},                      // the CRT's exit
+                {"ExitProcess(1)\n", Previous::kPromoted, Verdict::kAbnormal},           // a code other than 0
+                {"exit(3)\n", Previous::kPromoted, Verdict::kAbnormal},
+                {"TerminateProcess(self, 5)\n", Previous::kPromoted, Verdict::kAbnormal},
+                {"TerminateProcess(self, 0)\n", Previous::kPromoted, Verdict::kUnknown},  // not a quit: kept
+                {"FATAL: unimplemented import\n", Previous::kPromoted, Verdict::kAbnormal},
+                {"FATAL: SIGSEGV: guest memory fault at guest 0041F2A0\n", Previous::kPromoted, Verdict::kAbnormal},
+                {"FATAL: oops\nExitProcess(0)\n", Previous::kPromoted, Verdict::kAbnormal},  // code 0 after a crash
+                {"", Previous::kPromoted, Verdict::kUnknown},                            // vanished while the game ran
+            };
+            for (const Case& c : cases) {
+              Dir d;
+              Put(d.f.crash, old);  // a crash.log from an earlier run
+              const std::string session = std::string(kStart) + kState + c.tail;
+              Put(d.f.session, session);
+              Put(d.f.marker, "");  // (the game's exits are _Exit: the marker is always left)
+              ExitInfo info;
+              CHECK(HandlePrevious(d.f, ::rename, &info) == c.expect);
+              CHECK(info.verdict == c.verdict);
+              if (c.expect == Previous::kPromoted) {
+                CHECK(Get(d.f.crash) == session && Get(d.f.crash1) == old);
+              } else {
+                CHECK(Get(d.f.crash) == old && !Has(d.f.crash1));  // a normal quit never touches crash.log
+              }
+            }
+
+            // BeginRun hands over how the run before ended, for the note the new run writes.
+            Dir d;
+            Put(d.f.session, std::string(kStart) + kState + "ExitProcess(0)\n");
+            Put(d.f.marker, "");
+            const Run r = BeginRun(d.f);
+            CHECK(r.exit.verdict == Verdict::kNormal && r.exit.via == Via::kExitProcess && r.exit.code && *r.exit.code == 0);
+            if (r.fd >= 0) close(r.fd);
+          }
+
+          // ---- Normal quits, run after run: no false crash.log ----
+
+          static void TestQuitsNeverMakeCrashLogs() {
+            Dir d;
+            for (int i = 0; i < 6; i++) {
+              const std::string session = "[start] run " + std::to_string(i) + "\n" + kState;
+              const Previous p = Launch(d, session + "ExitProcess(0)\n", kSwiped);  // the game quits through its menu
+              CHECK(p == (i == 0 ? Previous::kNone : Previous::kNormal));
+              CHECK(!Has(d.f.crash) && !Has(d.f.crash1));
+            }
+            // Then one run the system closes: only that one is kept.
+            CHECK(Launch(d, std::string("[start] run 6\n") + kState, kSwiped) == Previous::kNormal);
+            CHECK(Launch(d, "[start] run 7\n", kSwiped) == Previous::kPromoted);
+            CHECK(Get(d.f.crash) == std::string("[start] run 6\n") + kState);
+          }
+
+          // ---- A log with two runs (the first could not be moved) is kept whole when either is worth it ----
+
+          static void TestTwoRunsInOneLog() {
+            const std::string crashed = std::string("[start] run 1\n") + kState + "FATAL: boom\n";
+            const std::string quit = std::string("[start] run 2\n") + kState + "ExitProcess(0)\n";
+            Dir d;
+            Put(d.f.session, crashed + quit);
+            Put(d.f.marker, "");
+            CHECK(HandlePrevious(d.f) == Previous::kPromoted);
+            CHECK(Get(d.f.crash) == crashed + quit);
+
+            Dir e;  // a normal run, then a launcher that vanished: nothing worth keeping
+            Put(e.f.session, quit + "[start] run 3\n");
+            Put(e.f.marker, "");
+            CHECK(HandlePrevious(e.f) == Previous::kUninformative && !Has(e.f.crash));
+          }
+
+          // The marker file is not evidence: for each log, the verdict is the same with the marker and without it.
+          static void TestMarkerIsNotEvidence() {
+            const std::string logs[] = {
+                "",
+                kStart,
+                std::string(kStart) + kState,
+                std::string(kStart) + kState + "ExitProcess(0)\n",
+                std::string(kStart) + kState + "ExitProcess(3)\n",
+                std::string(kStart) + kState + "TerminateProcess(self, 0)\n",
+                std::string(kStart) + kState + "exit(0)\n",
+                std::string(kStart) + kState + "FATAL: boom\nExitProcess(0)\n",
+                std::string(kStart) + kState + kCrash,
+                std::string(kStart) + kState + "\n[exit] v=1 via=atexit code=unknown\n",
+                std::string("[start] run 1\n") + kState + "FATAL: boom\n[start] run 2\n" + kState + "ExitProcess(0)\n",
+            };
+            for (const std::string& log : logs) {
+              Dir with, without;
+              Put(with.f.session, log);
+              Put(with.f.marker, "");
+              Put(without.f.session, log);
+              ExitInfo a, b;
+              const Previous pa = HandlePrevious(with.f, ::rename, &a);
+              const Previous pb = HandlePrevious(without.f, ::rename, &b);
+              CHECK(pa == pb);
+              CHECK(a.verdict == b.verdict && a.reason == b.reason && a.via == b.via && a.code == b.code);
+              CHECK(Get(with.f.crash) == Get(without.f.crash));
+            }
           }
 
           int main() {
@@ -3576,12 +4132,313 @@ jobs:
             TestFailedRename();
             TestNormalEnd();
             TestRepeatedLaunches();
+            TestExitPaths();
+            TestQuitsNeverMakeCrashLogs();
+            TestTwoRunsInOneLog();
+            TestMarkerIsNotEvidence();
             std::printf("%d checks, %d failed\n", g_run, g_fail);
             return g_fail ? 1 : 0;
           }
           IB_TEST2_END
           clang++ -std=c++20 -Isrc "$RUNNER_TEMP/touch_tests/crash_log_test.cpp" -o "$RUNNER_TEMP/touch_tests/crash_run"
           "$RUNNER_TEMP/touch_tests/crash_run"
+          # How a run's end is read from its log (src/exit_record.h): the lines the runtime prints on each way out.
+          cat > "$RUNNER_TEMP/touch_tests/exit_record_test.cpp" <<'IB_TEST3_END'
+          // Unit tests for how a run's end is read from its log (src/exit_record.h): plain C++, no files, no device.
+          // The lines are the ones the runtime prints on each way out (x86recomp: hle/kernel32.cpp ExitProcess and
+          // TerminateProcess, hle/ucrt.cpp ExitNow, log.cpp FatalF, dispatch.cpp the fault handlers), word for word.
+          #include <cstdio>
+          #include <string>
+
+          #include "exit_record.h"
+
+          using namespace lpmlog;
+
+          static int g_run = 0, g_fail = 0;
+          #define CHECK(c)                                         \
+            do {                                                   \
+              g_run++;                                             \
+              if (!(c)) {                                          \
+                g_fail++;                                          \
+                std::printf("FAIL  line %d: %s\n", __LINE__, #c); \
+              }                                                    \
+            } while (0)
+
+          // A log (lines separated by \n) as the scanner reads it. Only the log: the "running" marker file is not evidence.
+          static ExitInfo Read(const std::string& log) {
+            ExitScanner sc;
+            size_t from = 0;
+            for (size_t i = 0; i <= log.size(); i++) {
+              if (i == log.size() || log[i] == '\n') {
+                if (i > from || i < log.size()) sc.FeedLine(std::string_view(log).substr(from, i - from));
+                from = i + 1;
+              }
+            }
+            return sc.Result();
+          }
+
+          static const std::string kStart = "[start] iOS 26.0, iPhone, 8.0 GB memory, app 1.0 (1)\n";
+          static const std::string kState = "[state] fps 58, context 0, device keyboard+mouse, footprint 2100 MB, 900 MB left, heat 0\n";
+
+          // ---- Structured records ----
+
+          static void TestRecords() {
+            // Format, then parse: the same fields back.
+            const std::string line = FormatRecord("prev", {{"verdict", "normal"}, {"via", "ExitProcess"}, {"code", "0"}});
+            CHECK(line == "[prev] v=1 verdict=normal via=ExitProcess code=0");
+            Record r;
+            CHECK(ParseRecord(line, &r));
+            CHECK(r.tag == "prev" && r.version == 1 && r.fields.size() == 3);
+            CHECK(r.Get("via") && *r.Get("via") == "ExitProcess");
+            CHECK(r.Get("code") && *r.Get("code") == "0");
+            CHECK(!r.Get("nothing"));
+
+            // A value with spaces or "=" cannot break the record; an empty one is written "-".
+            const std::string odd = FormatRecord("x", {{"a", "two words"}, {"b", ""}, {"c", "k=v"}});
+            CHECK(odd == "[x] v=1 a=two_words b=- c=k_v");
+            Record o;
+            CHECK(ParseRecord(odd, &o) && o.fields.size() == 3 && *o.Get("a") == "two_words");
+
+            // The old free-text lines have a tag and no version.
+            Record f;
+            CHECK(ParseRecord("[state] fps 58, context 0, footprint 2100 MB", &f));
+            CHECK(f.tag == "state" && f.version == 0 && f.fields.empty());
+            CHECK(ParseRecord("[crash] SIGABRT (abort) number 6", &f) && f.tag == "crash" && f.version == 0);
+            CHECK(ParseRecord("  [exit] the game ended the normal way", &f) && f.tag == "exit");  // (spaces before are fine)
+
+            // Not records.
+            CHECK(!ParseRecord("", &f));
+            CHECK(!ParseRecord("ExitProcess(0)", &f));
+            CHECK(!ParseRecord("text [state] in the middle", &f));
+            CHECK(!ParseRecord("[unfinished", &f));
+            CHECK(!ParseRecord("[]", &f));
+            CHECK(!ParseRecord("[Bad Tag] v=1", &f));
+
+            // Odd words: no "=", an empty key, a bad key, a version that is not a number, or 0.
+            Record w;
+            CHECK(ParseRecord("[t] v=1 plain =novalue BAD=1 k=ok", &w));
+            CHECK(w.version == 1 && w.fields.size() == 1 && *w.Get("k") == "ok");
+            CHECK(ParseRecord("[t] v=abc k=1", &w) && w.version == 0 && w.Get("k"));
+            CHECK(ParseRecord("[t] v=0", &w) && w.version == 0);
+            CHECK(ParseRecord("[t] v=2 k=1", &w) && w.version == 2);  // (a later version still parses: its fields are read)
+          }
+
+          // ---- The ways out of the runtime ----
+
+          static void TestExitProcess() {
+            ExitInfo e = Read(kStart + kState + "ExitProcess(0)\n");  // the game's menu quit (it leaves through _Exit)
+            CHECK(e.verdict == Verdict::kNormal && e.via == Via::kExitProcess && e.code && *e.code == 0);
+            CHECK(e.reason == Reason::kCleanExit && !e.Keep());
+
+            e = Read(kStart + kState + "ExitProcess(1)\n");
+            CHECK(e.verdict == Verdict::kAbnormal && e.via == Via::kExitProcess && *e.code == 1 && e.reason == Reason::kNonzeroCode && e.Keep());
+
+            e = Read(kStart + "ExitProcess(4294967295)\n");  // (the code is unsigned: -1)
+            CHECK(e.verdict == Verdict::kAbnormal && *e.code == 4294967295LL);
+
+            // A quit says nothing if it is cut short.
+            for (const char* cut : {"ExitProcess(", "ExitProcess(0", "ExitProcess(x)", "ExitProcess()", "ExitProcess"}) {
+              e = Read(kStart + kState + cut + "\n");
+              CHECK(e.verdict == Verdict::kUnknown && e.via == Via::kNone && e.reason == Reason::kNoExitRecord);
+            }
+          }
+
+          static void TestTerminateProcess() {
+            ExitInfo e = Read(kStart + kState + "TerminateProcess(self, 0)\n");  // code 0 is not a quit here
+            CHECK(e.verdict == Verdict::kUnknown && e.via == Via::kTerminateProcess && *e.code == 0 && e.reason == Reason::kTerminateZero);
+            CHECK(e.Keep());  // (the game ran: kept, as Unknown)
+
+            e = Read(kStart + kState + "TerminateProcess(self, 3)\n");
+            CHECK(e.verdict == Verdict::kAbnormal && e.via == Via::kTerminateProcess && *e.code == 3);
+
+            e = Read(kStart + "TerminateProcess(self, 0)\n");  // nothing ran: nothing to keep
+            CHECK(e.verdict == Verdict::kUnknown && !e.Keep());
+
+            e = Read(kStart + kState + "TerminateProcess(self, \n");  // cut short
+            CHECK(e.via == Via::kNone);
+          }
+
+          static void TestCrtExit() {
+            ExitInfo e = Read(kStart + kState + "exit(0)\n");
+            CHECK(e.verdict == Verdict::kNormal && e.via == Via::kCrtExit && *e.code == 0 && !e.Keep());
+
+            e = Read(kStart + kState + "exit(3)\n");
+            CHECK(e.verdict == Verdict::kAbnormal && e.via == Via::kCrtExit && *e.code == 3);
+
+            e = Read(kStart + kState + "exit(-1)\n");  // (signed: it is printed with %d)
+            CHECK(e.verdict == Verdict::kAbnormal && *e.code == -1);
+
+            // "exit(" counts only where a line begins: the runtime's own line.
+            e = Read(kStart + kState + "the game said atexit(0) and exit(0)\n");
+            CHECK(e.via == Via::kNone && e.verdict == Verdict::kUnknown);
+          }
+
+          static void TestFatal() {
+            // FatalF (log.cpp) then _Exit(3).
+            ExitInfo e = Read(kStart + kState + "FATAL: unimplemented import kernel32.dll!Foo\n");
+            CHECK(e.verdict == Verdict::kAbnormal && e.fatal && e.reason == Reason::kFatalRecord && e.Keep());
+
+            // The fault handler (dispatch.cpp): the report, then _Exit(3) / _exit(4).
+            e = Read(kStart + kState + "FATAL: SIGSEGV: guest memory fault at guest 0041F2A0\n  thread 'main', pc 0x1, caller:\n");
+            CHECK(e.verdict == Verdict::kAbnormal && e.fatal);
+            e = Read(kStart + kState + "FATAL: SIGBUS: host fault at 0x10 (runtime bug)\n");
+            CHECK(e.verdict == Verdict::kAbnormal && e.fatal);
+            e = Read(kStart + kState + "FATAL: cannot resume after a guest exception from a fault on this host\n");
+            CHECK(e.verdict == Verdict::kAbnormal && e.fatal);
+
+            // An ExitProcess(0) after a sign of a crash is not a normal exit: the code alone proves nothing.
+            e = Read(kStart + kState + "FATAL: something broke\nExitProcess(0)\n");
+            CHECK(e.verdict == Verdict::kAbnormal && e.reason == Reason::kFatalRecord && e.via == Via::kExitProcess && *e.code == 0);
+            e = Read(kStart + kState + "\n[crash] SIGABRT (abort) number 6\nexit(0)\n");
+            CHECK(e.verdict == Verdict::kAbnormal && e.reason == Reason::kCrashRecord);
+            e = Read(kStart + kState + "\n[crash] std::terminate: an uncaught C++ exception\n[exit] v=1 via=atexit code=unknown\n");
+            CHECK(e.verdict == Verdict::kAbnormal);
+          }
+
+          static void TestHostExit() {
+            // crash_log.h's exit hook (the host's exit()): the structured record, and the first version's text.
+            ExitInfo e = Read(kStart + kState + "\n[exit] v=1 via=atexit code=unknown\n");
+            CHECK(e.verdict == Verdict::kNormal && e.via == Via::kHostExit && !e.code && !e.Keep());
+            e = Read(kStart + kState + "[exit] the game ended the normal way\n");
+            CHECK(e.verdict == Verdict::kNormal && e.via == Via::kHostExit);
+            e = Read(kStart + kState + "\n[exit] v=1 via=atexit code=7\n");  // (a code, if a later version gives one)
+            CHECK(e.verdict == Verdict::kAbnormal && *e.code == 7);
+            e = Read(kStart + kState + "\n[exit] v=1 via=atexit code=0\n");
+            CHECK(e.verdict == Verdict::kNormal && *e.code == 0);
+
+            // No exit record is Unknown: only an explicit record is proof of a normal end.
+            e = Read(kStart + kState);
+            CHECK(e.verdict == Verdict::kUnknown && e.reason == Reason::kNoExitRecord && e.Keep());
+            e = Read(kStart);  // launcher-only run: unknown, but not worth retaining
+            CHECK(e.verdict == Verdict::kUnknown && !e.Keep());
+          }
+
+          static void TestVanished() {
+            // Swiped away, killed by the system, power: no exit line at all.
+            ExitInfo e = Read(kStart + kState);
+            CHECK(e.verdict == Verdict::kUnknown && e.reason == Reason::kNoExitRecord && e.via == Via::kNone && !e.code);
+            CHECK(e.state && e.Keep());
+
+            e = Read(kStart);  // a launcher only
+            CHECK(e.verdict == Verdict::kUnknown && !e.state && !e.Keep() && !e.Meaningful());
+
+            e = Read("");
+            CHECK(e.verdict == Verdict::kUnknown && !e.Keep());
+            e = Read("");
+            CHECK(e.verdict == Verdict::kUnknown && e.reason == Reason::kNoExitRecord);
+
+            // The last lifecycle record is carried, for the note the next run writes.
+            e = Read(kStart + kState + "\n[life] v=1 event=active\n[life] v=1 event=background\n");
+            CHECK(e.verdict == Verdict::kUnknown && e.life == "background" && e.Keep());
+          }
+
+          // ---- Logs that hold more than one run ----
+
+          static void TestSeveralRuns() {
+            // A run worth keeping, then a normal one after it (the first could not be moved): reported, not hidden.
+            const std::string crashed = kStart + kState + "\n[crash] SIGABRT (abort) number 6\n";
+            const std::string normal = kStart + kState + "ExitProcess(0)\n";
+            ExitInfo e = Read(crashed + normal);
+            CHECK(e.verdict == Verdict::kAbnormal && e.crash && e.Keep());
+
+            // A nonzero exit, then a normal one.
+            e = Read(kStart + kState + "ExitProcess(2)\n" + normal);
+            CHECK(e.verdict == Verdict::kAbnormal && e.reason == Reason::kNonzeroCode);
+
+            // A run that vanished while the game ran, then a normal one.
+            e = Read(kStart + kState + normal);
+            CHECK(e.verdict == Verdict::kUnknown && e.state && e.Keep());
+
+            // A run that vanished as a launcher only, then a normal one: nothing to keep.
+            e = Read(kStart + normal);
+            CHECK(e.verdict == Verdict::kNormal && !e.Keep());
+
+            // Two exit lines with no new run between them (threads leaving at once): a code other than 0 stays.
+            e = Read(kStart + kState + "ExitProcess(2)\nExitProcess(0)\n");
+            CHECK(e.verdict == Verdict::kAbnormal && e.reason == Reason::kNonzeroCode);
+            e = Read(kStart + kState + "exit(0)\nExitProcess(0)\n");
+            CHECK(e.verdict == Verdict::kNormal);
+
+            // Normal, then normal.
+            e = Read(normal + normal);
+            CHECK(e.verdict == Verdict::kNormal);
+
+            // The lines the next run writes about the one before ("[start] ..." and "[prev] ...") are not evidence.
+            e = Read(kStart + "[start] the run before did not end the normal way\n" + ExitInfo().ToRecord("none") + "\n");
+            CHECK(e.verdict == Verdict::kUnknown && !e.Keep());
+          }
+
+          // ---- The note about the run before ----
+
+          static void TestPrevRecord() {
+            ExitInfo e = Read(kStart + kState + "ExitProcess(0)\n");
+            const std::string rec = e.ToRecord("none");
+            CHECK(rec == "[prev] v=1 verdict=normal via=ExitProcess code=0 reason=clean-exit life=none kept=none");
+            Record r;
+            CHECK(ParseRecord(rec, &r) && *r.Get("verdict") == "normal" && *r.Get("kept") == "none");
+
+            e = Read(kStart + kState);
+            CHECK(e.ToRecord("crash.log") == "[prev] v=1 verdict=unknown via=none code=unknown reason=no-exit-record life=none kept=crash.log");
+
+            // What the note holds can never read as evidence in the log it is written to.
+            for (const char* kept : {"none", "crash.log", "session.log"}) {
+              const std::string n = e.ToRecord(kept);
+              CHECK(n.find("[crash]") == std::string::npos && n.find("[state]") == std::string::npos && n.find("[exit]") == std::string::npos);
+              CHECK(n.find("FATAL:") == std::string::npos && n.find("ExitProcess(") == std::string::npos);
+            }
+          }
+
+          // ---- Interleaved and damaged lines ----
+
+          static void TestDamagedLines() {
+            // A sign of a crash is found even glued to unfinished output; a sign of a good exit is not.
+            ExitInfo e = Read(kStart + kState + "loading assets[crash] SIGABRT number 6\n");
+            CHECK(e.verdict == Verdict::kAbnormal);
+            e = Read(kStart + kState + "loading assetsFATAL: x\n");
+            CHECK(e.verdict == Verdict::kAbnormal);
+            e = Read(kStart + kState + "loading assets[exit] v=1 via=atexit\n");  // (not at the start of its line)
+            CHECK(e.verdict == Verdict::kUnknown);
+            e = Read(kStart + kState + "frame 12 [exit] v=1\n");
+            CHECK(e.verdict == Verdict::kUnknown);
+
+            // Windows line ends, trailing spaces.
+            e = Read(kStart + kState + "ExitProcess(0)\r\n");
+            CHECK(e.verdict == Verdict::kNormal);
+            e = Read(kStart + kState + "ExitProcess(0)  \n");
+            CHECK(e.verdict == Verdict::kNormal);
+
+            // The runtime line glued after unfinished output is still read (ExitProcess( is distinctive).
+            e = Read(kStart + kState + "streaming 12 of 40ExitProcess(0)\n");
+            CHECK(e.verdict == Verdict::kNormal);
+
+            // The last line has no newline (the log was cut there).
+            e = Read(kStart + kState + "ExitProcess(0)");
+            CHECK(e.verdict == Verdict::kNormal);
+            e = Read(kStart + kState + "ExitProcess(0");
+            CHECK(e.verdict == Verdict::kUnknown);
+
+            // A backtrace that names the function is not an exit.
+            e = Read(kStart + kState + "3  libgame  0x1234 hle_kernel32_ExitProcess + 88\n");
+            CHECK(e.verdict == Verdict::kUnknown);
+          }
+
+          int main() {
+            TestRecords();
+            TestExitProcess();
+            TestTerminateProcess();
+            TestCrtExit();
+            TestFatal();
+            TestHostExit();
+            TestVanished();
+            TestSeveralRuns();
+            TestPrevRecord();
+            TestDamagedLines();
+            std::printf("%d checks, %d failed\n", g_run, g_fail);
+            return g_fail ? 1 : 0;
+          }
+          IB_TEST3_END
+          clang++ -std=c++20 -Isrc "$RUNNER_TEMP/touch_tests/exit_record_test.cpp" -o "$RUNNER_TEMP/touch_tests/exit_run"
+          "$RUNNER_TEMP/touch_tests/exit_run"
 
       - name: Lifter (Mac build, first pass)
         working-directory: lpm
