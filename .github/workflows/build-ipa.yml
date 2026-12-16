@@ -2903,6 +2903,527 @@ jobs:
           // (Each file that includes this runs it; only the first does anything.)
           __attribute__((constructor)) static void LpmLogStart() { lpmlog::Start(); }
           IB_FILE_END
+          # The launcher's Custom resolution (a fifth choice in the Resolution row, with a popup): the checking is plain C++
+          # (tested below), the popup a header the launcher includes, and a second exact-string patch wires them in.
+          cat > src/custom_resolution.h <<'IB_FILE_END'
+          // The launcher's "Custom" resolution: what the player types, checked and described. Pure C++ (no UIKit,
+          // no files), so it is tested on the runner (custom_resolution_test.cpp). Used by custom_resolution_ui.h
+          // (the popup) and by the launcher (what is saved, and the display-mode list on an iPhone).
+          //
+          // Sizes are in pixels. The screen is the device's native size, long side first (the app runs in landscape).
+          #pragma once
+
+          #include <algorithm>
+          #include <cmath>
+          #include <cstdio>
+          #include <string>
+          #include <string_view>
+
+          namespace gtaiv::customres {
+
+          struct Screen {
+            double long_side = 0;   // pixels, the longer side of UIScreen's nativeBounds
+            double short_side = 0;  // pixels, the shorter side
+          };
+
+          // The smallest and largest size accepted. A side is at least kMinSide and at most twice the screen's long
+          // side; the pixels in all are at most four times the screen's own (twice as many on each side).
+          constexpr int kMinSide = 320;
+          struct Limits {
+            int min_side = kMinSide;
+            int max_side = 0;            // even
+            long long max_pixels = 0;
+          };
+
+          inline int RoundDownEven(int v) { return v - (v % 2); }
+
+          inline Limits LimitsFor(const Screen& s) {
+            Limits l;
+            l.max_side = RoundDownEven(int(std::floor(2.0 * s.long_side)));
+            l.max_pixels = (long long)std::floor(4.0 * s.long_side * s.short_side);
+            return l;
+          }
+
+          // Digits only (no sign, no point, no letters, no spaces inside); empty and anything longer than 9 digits is
+          // not a number here. Spaces around the digits are ignored.
+          inline bool ParseDimension(std::string_view text, long* out) {
+            size_t a = 0, b = text.size();
+            while (a < b && text[a] == ' ') a++;
+            while (b > a && text[b - 1] == ' ') b--;
+            if (a == b || b - a > 9) return false;
+            long v = 0;
+            for (size_t i = a; i < b; i++) {
+              if (text[i] < '0' || text[i] > '9') return false;
+              v = v * 10 + (text[i] - '0');
+            }
+            *out = v;
+            return true;
+          }
+
+          // "480000" -> "480,000".
+          inline std::string FormatThousands(long long v) {
+            std::string digits = std::to_string(v < 0 ? -v : v), out;
+            const size_t n = digits.size();
+            for (size_t i = 0; i < n; i++) {
+              out += digits[i];
+              if (i + 1 < n && (n - 1 - i) % 3 == 0) out += ',';
+            }
+            return v < 0 ? "-" + out : out;
+          }
+
+          inline std::string SizeText(int w, int h) { return std::to_string(w) + "×" + std::to_string(h); }
+
+          inline long long Gcd(long long a, long long b) {
+            while (b) { const long long t = a % b; a = b; b = t; }
+            return a;
+          }
+
+          // The reduced ratio ("4:3", "16:9"), or, when that is not a simple one (a side over 32), a decimal ("2.16:1").
+          inline std::string AspectText(int w, int h) {
+            if (w <= 0 || h <= 0) return "";
+            const long long g = Gcd(w, h);
+            const long long a = w / g, b = h / g;
+            if (a <= 32 && b <= 32) return std::to_string(a) + ":" + std::to_string(b);
+            char buf[32];
+            std::snprintf(buf, sizeof buf, "%.2f:1", double(w) / double(h));
+            return buf;
+          }
+
+          // How much lighter or heavier w x h is than ref_w x ref_h, from the pixel counts:
+          // "About 46% lighter than 1388×642".
+          inline std::string WeightText(int w, int h, int ref_w, int ref_h) {
+            const double p = double(w) * h, r = double(ref_w) * ref_h;
+            if (p <= 0 || r <= 0) return "";
+            const long pct = std::lround(std::fabs(1.0 - p / r) * 100.0);
+            const std::string ref = SizeText(ref_w, ref_h);
+            if (pct == 0) return "About the same weight as " + ref;
+            return "About " + std::to_string(pct) + "% " + (p < r ? "lighter" : "heavier") + " than " + ref;
+          }
+
+          // Whether the picture, drawn at its own aspect, leaves bars on this screen (the renderer keeps the aspect).
+          inline bool LeavesBars(int w, int h, const Screen& s) {
+            if (w <= 0 || h <= 0 || s.long_side <= 0 || s.short_side <= 0) return false;
+            const double mine = double(w) / h, screen = s.long_side / s.short_side;
+            return std::fabs(mine - screen) / screen > 0.02;
+          }
+
+          // More pixels than the screen has by a quarter: the render targets and their copies may not fit in memory.
+          inline bool MemoryRisk(int w, int h, const Screen& s) {
+            return double(w) * h > 1.25 * s.long_side * s.short_side;
+          }
+
+          // A side past the screen's own: the game's graphics menu lists only sizes up to the desktop's, so it may not
+          // show this one (the size still applies from the launcher).
+          inline bool BiggerThanScreen(int w, int h, const Screen& s) {
+            return w > s.long_side || h > s.short_side;
+          }
+
+          struct Check {
+            bool ok = false;
+            int w = 0, h = 0;       // rounded down to even, when ok
+            std::string error;      // when not ok: what to tell the player
+          };
+
+          // What was typed, validated: both numbers, the range, rounded down to even.
+          inline Check Validate(std::string_view w_text, std::string_view h_text, const Screen& screen) {
+            Check c;
+            long w = 0, h = 0;
+            auto blank = [](std::string_view t) {
+              for (char ch : t) if (ch != ' ') return false;
+              return true;
+            };
+            if (blank(w_text) || blank(h_text)) {
+              c.error = "Enter a width and a height.";
+              return c;
+            }
+            if (!ParseDimension(w_text, &w) || !ParseDimension(h_text, &h)) {
+              c.error = "Use whole numbers only (digits 0-9).";
+              return c;
+            }
+            const Limits lim = LimitsFor(screen);
+            const char* names[2] = {"Width", "Height"};
+            const long vals[2] = {w, h};
+            for (int i = 0; i < 2; i++) {
+              if (vals[i] < lim.min_side) {
+                c.error = std::string(names[i]) + " must be at least " + std::to_string(lim.min_side) + ".";
+                return c;
+              }
+              if (vals[i] > lim.max_side) {
+                c.error = std::string(names[i]) + " can be at most " + std::to_string(lim.max_side) + " on this screen.";
+                return c;
+              }
+            }
+            c.w = RoundDownEven(int(w));
+            c.h = RoundDownEven(int(h));
+            if (c.w < lim.min_side || c.h < lim.min_side) {  // (the minimum is even: this cannot happen, but is kept honest)
+              c.error = "Width and height must be at least " + std::to_string(lim.min_side) + ".";
+              return c;
+            }
+            if ((long long)c.w * c.h > lim.max_pixels) {
+              c.error = "Too many pixels for this screen (at most " + FormatThousands(lim.max_pixels) + ").";
+              c.w = c.h = 0;
+              return c;
+            }
+            c.ok = true;
+            return c;
+          }
+
+          // Whether a saved size is still one Validate accepts (it is even, and in range).
+          inline bool SavedIsValid(long w, long h, const Screen& screen) {
+            if (w <= 0 || h <= 0 || w % 2 || h % 2) return false;
+            return Validate(std::to_string(w), std::to_string(h), screen).ok;
+          }
+
+          // The live box under the fields, from the text as typed. `has_numbers` is false until both parse (and then
+          // nothing else is set); the size shown is the one that would be saved (rounded down to even).
+          struct Info {
+            bool has_numbers = false;
+            int w = 0, h = 0;
+            std::string summary;  // "480,000 pixels · 4:3"
+            std::string weight;   // "About 46% lighter than 1388×642"
+            bool bars = false, memory = false, bigger = false;
+          };
+
+          inline Info Describe(std::string_view w_text, std::string_view h_text, const Screen& screen, int ref_w, int ref_h) {
+            Info i;
+            long w = 0, h = 0;
+            if (!ParseDimension(w_text, &w) || !ParseDimension(h_text, &h) || w < 2 || h < 2) return i;
+            i.has_numbers = true;
+            i.w = RoundDownEven(int(std::min<long>(w, 100000)));
+            i.h = RoundDownEven(int(std::min<long>(h, 100000)));
+            const long long px = (long long)i.w * i.h;
+            i.summary = FormatThousands(px) + " pixels · " + AspectText(i.w, i.h);
+            i.weight = WeightText(i.w, i.h, ref_w, ref_h);
+            i.bars = LeavesBars(i.w, i.h, screen);
+            i.memory = MemoryRisk(i.w, i.h, screen);
+            i.bigger = BiggerThanScreen(i.w, i.h, screen);
+            return i;
+          }
+
+          // The "WxH,WxH,..." list of display modes with w x h in it once (the iPhone's list, GTAIV_DISPLAY_EXTRA_MODES).
+          inline std::string WithMode(const std::string& list, int w, int h) {
+            const std::string mode = std::to_string(w) + "x" + std::to_string(h);
+            size_t from = 0;
+            while (from <= list.size()) {
+              size_t to = list.find(',', from);
+              if (to == std::string::npos) to = list.size();
+              if (list.compare(from, to - from, mode) == 0) return list;
+              from = to + 1;
+            }
+            return list.empty() ? mode : list + "," + mode;
+          }
+
+          }  // namespace gtaiv::customres
+          IB_FILE_END
+          cat > src/custom_resolution_ui.h <<'IB_FILE_END'
+          // The launcher's "Custom resolution" popup (UIKit, no storyboard) and the resolution row's segmented control
+          // that can be tapped again. Included once by launcher_ios.mm (patch_launcher_resolution.py), inside its
+          // !TARGET_OS_TV part. The checking and the words are custom_resolution.h (tested on the runner); this file is
+          // only the views, which are checked on a device.
+          #pragma once
+
+          #import <UIKit/UIKit.h>
+
+          #include <string>
+
+          #include "custom_resolution.h"
+
+          // The resolution row's segmented control. UIKit sends no "value changed" when the segment that is already
+          // selected is tapped again; for the Custom segment that tap reopens the popup, so it is sent here.
+          @interface LpmResolutionSegmented : UISegmentedControl
+          @property(nonatomic) NSInteger repeatSegment;  // the segment whose second tap counts (-1: none)
+          @end
+
+          @implementation LpmResolutionSegmented
+          - (void)touchesEnded:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)event {
+            const NSInteger before = self.selectedSegmentIndex;
+            [super touchesEnded:touches withEvent:event];
+            UITouch* touch = touches.anyObject;
+            const bool inside = touch && CGRectContainsPoint(self.bounds, [touch locationInView:self]);
+            if (inside && before == self.repeatSegment && self.selectedSegmentIndex == before)
+              [self sendActionsForControlEvents:UIControlEventValueChanged];
+          }
+          @end
+
+          // The popup: a card over the launcher with the two sizes, three presets and a live note. Apply checks the
+          // numbers (custom_resolution.h) and, if they are good, calls applyHandler; Cancel calls cancelHandler.
+          @interface LpmCustomResolution : UIViewController <UITextFieldDelegate, UIGestureRecognizerDelegate>
+          @property(nonatomic) int initialWidth, initialHeight;      // what the fields start with
+          @property(nonatomic) int smallestWidth, smallestHeight;    // the smallest preset: what the note compares with
+          @property(nonatomic) double screenLong, screenShort;       // the screen's native size, in pixels
+          @property(copy) void (^applyHandler)(int w, int h);
+          @property(copy) void (^cancelHandler)(void);
+          @end
+
+          @implementation LpmCustomResolution {
+            UIView* _card;
+            NSLayoutConstraint* _centerY;
+            UITextField* _widthField;
+            UITextField* _heightField;
+            UILabel* _summary;
+            UILabel* _weight;
+            UILabel* _bars;
+            UILabel* _memory;
+            UILabel* _bigger;
+            UILabel* _error;
+            UIStackView* _info;
+            BOOL _finished;
+          }
+
+          - (gtaiv::customres::Screen)screen {
+            gtaiv::customres::Screen s;
+            s.long_side = self.screenLong;
+            s.short_side = self.screenShort;
+            return s;
+          }
+
+          static UILabel* LpmPopupLabel(UIFont* font, UIColor* color) {
+            UILabel* l = [UILabel new];
+            l.font = font;
+            l.textColor = color;
+            l.numberOfLines = 0;
+            return l;
+          }
+
+          - (UITextField*)makeField:(NSString*)name {
+            UITextField* f = [UITextField new];
+            f.keyboardType = UIKeyboardTypeNumberPad;
+            f.textAlignment = NSTextAlignmentCenter;
+            f.font = [UIFont monospacedDigitSystemFontOfSize:22 weight:UIFontWeightRegular];
+            f.textColor = UIColor.whiteColor;
+            f.backgroundColor = [UIColor colorWithWhite:0.2 alpha:1];
+            f.layer.cornerRadius = 10;
+            f.accessibilityLabel = name;
+            f.delegate = self;
+            [f addTarget:self action:@selector(edited) forControlEvents:UIControlEventEditingChanged];
+            [f.heightAnchor constraintEqualToConstant:48].active = YES;
+            return f;
+          }
+
+          - (UIButton*)makeButton:(NSString*)title filled:(BOOL)filled {
+            UIButtonConfiguration* c = filled ? [UIButtonConfiguration filledButtonConfiguration] : [UIButtonConfiguration grayButtonConfiguration];
+            c.title = title;
+            c.cornerStyle = UIButtonConfigurationCornerStyleMedium;
+            UIButton* b = [UIButton buttonWithConfiguration:c primaryAction:nil];
+            [b.heightAnchor constraintGreaterThanOrEqualToConstant:44].active = YES;
+            return b;
+          }
+
+          - (void)viewDidLoad {
+            [super viewDidLoad];
+            self.overrideUserInterfaceStyle = UIUserInterfaceStyleDark;
+            self.view.backgroundColor = [UIColor colorWithWhite:0 alpha:0.55];
+            UITapGestureRecognizer* tap = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(dismissKeyboard)];
+            tap.delegate = self;
+            [self.view addGestureRecognizer:tap];
+
+            _card = [UIView new];
+            _card.translatesAutoresizingMaskIntoConstraints = NO;
+            _card.backgroundColor = [UIColor colorWithWhite:0.11 alpha:1];
+            _card.layer.cornerRadius = 18;
+            [self.view addSubview:_card];
+
+            UILabel* title = LpmPopupLabel([UIFont preferredFontForTextStyle:UIFontTextStyleTitle3], UIColor.whiteColor);
+            title.text = @"Custom resolution";
+            title.accessibilityTraits |= UIAccessibilityTraitHeader;
+
+            // Width × Height
+            _widthField = [self makeField:@"Width"];
+            _heightField = [self makeField:@"Height"];
+            _widthField.text = [NSString stringWithFormat:@"%d", self.initialWidth];
+            _heightField.text = [NSString stringWithFormat:@"%d", self.initialHeight];
+            UILabel* wLabel = LpmPopupLabel([UIFont preferredFontForTextStyle:UIFontTextStyleCaption1], UIColor.secondaryLabelColor);
+            wLabel.text = @"Width";
+            UILabel* hLabel = LpmPopupLabel([UIFont preferredFontForTextStyle:UIFontTextStyleCaption1], UIColor.secondaryLabelColor);
+            hLabel.text = @"Height";
+            UIStackView* wCol = [[UIStackView alloc] initWithArrangedSubviews:@[ wLabel, _widthField ]];
+            UIStackView* hCol = [[UIStackView alloc] initWithArrangedSubviews:@[ hLabel, _heightField ]];
+            for (UIStackView* s in @[ wCol, hCol ]) {
+              s.axis = UILayoutConstraintAxisVertical;
+              s.spacing = 4;
+            }
+            UILabel* times = LpmPopupLabel([UIFont systemFontOfSize:20], UIColor.secondaryLabelColor);
+            times.text = @"×";
+            times.isAccessibilityElement = NO;
+            UIView* timesBox = [UIView new];  // (centred on the fields' row, not on their labels)
+            times.translatesAutoresizingMaskIntoConstraints = NO;
+            [timesBox addSubview:times];
+            [NSLayoutConstraint activateConstraints:@[
+              [times.centerXAnchor constraintEqualToAnchor:timesBox.centerXAnchor],
+              [times.bottomAnchor constraintEqualToAnchor:timesBox.bottomAnchor constant:-12],
+              [timesBox.widthAnchor constraintEqualToConstant:24],
+            ]];
+            UIStackView* sizes = [[UIStackView alloc] initWithArrangedSubviews:@[ wCol, timesBox, hCol ]];
+            sizes.axis = UILayoutConstraintAxisHorizontal;
+            sizes.spacing = 4;
+            [wCol.widthAnchor constraintEqualToAnchor:hCol.widthAnchor].active = YES;
+
+            // Presets
+            UIStackView* chips = [UIStackView new];
+            chips.axis = UILayoutConstraintAxisHorizontal;
+            chips.spacing = 8;
+            chips.distribution = UIStackViewDistributionFillEqually;
+            static const int kChips[3][2] = {{800, 600}, {1280, 720}, {1920, 1080}};
+            for (int i = 0; i < 3; i++) {
+              UIButtonConfiguration* c = [UIButtonConfiguration grayButtonConfiguration];
+              c.title = @(gtaiv::customres::SizeText(kChips[i][0], kChips[i][1]).c_str());
+              c.cornerStyle = UIButtonConfigurationCornerStyleCapsule;
+              c.contentInsets = NSDirectionalEdgeInsetsMake(6, 4, 6, 4);
+              UIButton* b = [UIButton buttonWithConfiguration:c primaryAction:nil];
+              b.tag = i;
+              b.titleLabel.adjustsFontSizeToFitWidth = YES;
+              [b addTarget:self action:@selector(chip:) forControlEvents:UIControlEventTouchUpInside];
+              [chips addArrangedSubview:b];
+            }
+
+            // The live note
+            _summary = LpmPopupLabel([UIFont preferredFontForTextStyle:UIFontTextStyleBody], UIColor.whiteColor);
+            _weight = LpmPopupLabel([UIFont preferredFontForTextStyle:UIFontTextStyleSubheadline], UIColor.secondaryLabelColor);
+            _bars = LpmPopupLabel([UIFont preferredFontForTextStyle:UIFontTextStyleSubheadline], UIColor.systemOrangeColor);
+            _memory = LpmPopupLabel([UIFont preferredFontForTextStyle:UIFontTextStyleSubheadline], UIColor.systemOrangeColor);
+            _bigger = LpmPopupLabel([UIFont preferredFontForTextStyle:UIFontTextStyleSubheadline], UIColor.systemOrangeColor);
+            _bars.text = @"Black bars on this screen";
+            _memory.text = @"High: the game may run out of memory";
+            _bigger.text = @"Bigger than the screen: the game's own graphics menu may not list it";
+            _info = [[UIStackView alloc] initWithArrangedSubviews:@[ _summary, _weight, _bars, _memory, _bigger ]];
+            _info.axis = UILayoutConstraintAxisVertical;
+            _info.spacing = 2;
+            _info.layoutMarginsRelativeArrangement = YES;
+            _info.layoutMargins = UIEdgeInsetsMake(12, 14, 12, 14);
+            _info.backgroundColor = [UIColor colorWithWhite:0.17 alpha:1];
+            _info.layer.cornerRadius = 12;
+
+            _error = LpmPopupLabel([UIFont preferredFontForTextStyle:UIFontTextStyleSubheadline], UIColor.systemRedColor);
+            _error.hidden = YES;
+
+            UIButton* cancel = [self makeButton:@"Cancel" filled:NO];
+            UIButton* apply = [self makeButton:@"Apply" filled:YES];
+            [cancel addTarget:self action:@selector(cancel) forControlEvents:UIControlEventTouchUpInside];
+            [apply addTarget:self action:@selector(apply) forControlEvents:UIControlEventTouchUpInside];
+            UIStackView* buttons = [[UIStackView alloc] initWithArrangedSubviews:@[ cancel, apply ]];
+            buttons.axis = UILayoutConstraintAxisHorizontal;
+            buttons.spacing = 10;
+            buttons.distribution = UIStackViewDistributionFillEqually;
+
+            UIStackView* column = [[UIStackView alloc] initWithArrangedSubviews:@[ title, sizes, chips, _info, _error, buttons ]];
+            column.axis = UILayoutConstraintAxisVertical;
+            column.spacing = 14;
+            column.translatesAutoresizingMaskIntoConstraints = NO;
+            [_card addSubview:column];
+
+            _centerY = [_card.centerYAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.centerYAnchor];
+            NSLayoutConstraint* width = [_card.widthAnchor constraintEqualToConstant:380];
+            width.priority = UILayoutPriorityDefaultHigh;
+            [NSLayoutConstraint activateConstraints:@[
+              [_card.centerXAnchor constraintEqualToAnchor:self.view.centerXAnchor], _centerY, width,
+              [_card.leadingAnchor constraintGreaterThanOrEqualToAnchor:self.view.safeAreaLayoutGuide.leadingAnchor constant:16],
+              [_card.trailingAnchor constraintLessThanOrEqualToAnchor:self.view.safeAreaLayoutGuide.trailingAnchor constant:-16],
+              [_card.topAnchor constraintGreaterThanOrEqualToAnchor:self.view.safeAreaLayoutGuide.topAnchor constant:8],
+              [column.topAnchor constraintEqualToAnchor:_card.topAnchor constant:20],
+              [column.bottomAnchor constraintEqualToAnchor:_card.bottomAnchor constant:-20],
+              [column.leadingAnchor constraintEqualToAnchor:_card.leadingAnchor constant:20],
+              [column.trailingAnchor constraintEqualToAnchor:_card.trailingAnchor constant:-20],
+            ]];
+            [self refreshNote];
+          }
+
+          - (void)viewWillAppear:(BOOL)animated {
+            [super viewWillAppear:animated];
+            [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(keyboardChanged:)
+                                                       name:UIKeyboardWillChangeFrameNotification object:nil];
+          }
+
+          - (void)viewWillDisappear:(BOOL)animated {
+            [super viewWillDisappear:animated];
+            [NSNotificationCenter.defaultCenter removeObserver:self];
+          }
+
+          // The keyboard covers the card (the iPhone is in landscape): move the card up by what it covers.
+          - (void)keyboardChanged:(NSNotification*)n {
+            const CGRect kb = [self.view convertRect:[n.userInfo[UIKeyboardFrameEndUserInfoKey] CGRectValue] fromView:nil];
+            const CGFloat bottom = CGRectGetMaxY(_card.frame) - _centerY.constant;  // where the card ends when centred
+            const CGFloat room = _card.frame.origin.y - _centerY.constant - self.view.safeAreaInsets.top - 8;
+            CGFloat shift = kb.origin.y >= CGRectGetMaxY(self.view.bounds) - 1 ? 0 : std::max<CGFloat>(0, bottom - kb.origin.y + 12);
+            shift = std::min(shift, std::max<CGFloat>(0, room));
+            _centerY.constant = -shift;
+            const NSTimeInterval duration = [n.userInfo[UIKeyboardAnimationDurationUserInfoKey] doubleValue];
+            [UIView animateWithDuration:duration animations:^{ [self.view layoutIfNeeded]; }];
+          }
+
+          - (BOOL)gestureRecognizer:(UIGestureRecognizer*)g shouldReceiveTouch:(UITouch*)touch {
+            return touch.view == self.view;  // the dim area, not the card
+          }
+
+          - (void)dismissKeyboard {
+            [self.view endEditing:YES];
+          }
+
+          // Only digits, and no more than 5 of them (pasted text is cut the same way).
+          - (BOOL)textField:(UITextField*)f shouldChangeCharactersInRange:(NSRange)range replacementString:(NSString*)s {
+            NSCharacterSet* notDigits = [[NSCharacterSet decimalDigitCharacterSet] invertedSet];
+            if ([s rangeOfCharacterFromSet:notDigits].location != NSNotFound) return NO;
+            return [f.text stringByReplacingCharactersInRange:range withString:s].length <= 5;
+          }
+
+          - (void)chip:(UIButton*)b {
+            static const int kChips[3][2] = {{800, 600}, {1280, 720}, {1920, 1080}};
+            _widthField.text = [NSString stringWithFormat:@"%d", kChips[b.tag][0]];
+            _heightField.text = [NSString stringWithFormat:@"%d", kChips[b.tag][1]];
+            [self edited];
+          }
+
+          - (void)edited {
+            _error.hidden = YES;
+            [self refreshNote];
+          }
+
+          // The note under the fields, from what is typed now.
+          - (void)refreshNote {
+            const std::string w = _widthField.text.UTF8String ?: "", h = _heightField.text.UTF8String ?: "";
+            const gtaiv::customres::Info i = gtaiv::customres::Describe(w, h, [self screen], self.smallestWidth, self.smallestHeight);
+            if (!i.has_numbers) {
+              _summary.text = @"Type a width and a height";
+              _weight.hidden = _bars.hidden = _memory.hidden = _bigger.hidden = YES;
+              return;
+            }
+            _summary.text = @(i.summary.c_str());
+            _weight.text = @(i.weight.c_str());
+            _weight.hidden = i.weight.empty();
+            _bars.hidden = !i.bars;
+            _memory.hidden = !i.memory;
+            _bigger.hidden = !i.bigger;
+          }
+
+          - (void)cancel {
+            [self finish:^{
+              if (self.cancelHandler) self.cancelHandler();
+            }];
+          }
+
+          - (void)apply {
+            const std::string w = _widthField.text.UTF8String ?: "", h = _heightField.text.UTF8String ?: "";
+            const gtaiv::customres::Check c = gtaiv::customres::Validate(w, h, [self screen]);
+            if (!c.ok) {  // stay open, and say why
+              _error.text = @(c.error.c_str());
+              _error.hidden = NO;
+              UIAccessibilityPostNotification(UIAccessibilityAnnouncementNotification, _error.text);
+              return;
+            }
+            const int cw = c.w, ch = c.h;
+            [self finish:^{
+              if (self.applyHandler) self.applyHandler(cw, ch);
+            }];
+          }
+
+          // Closes the popup (once, whatever is tapped meanwhile), then does what was asked.
+          - (void)finish:(void (^)(void))then {
+            if (_finished) return;
+            _finished = YES;
+            [self.view endEditing:YES];
+            [self dismissViewControllerAnimated:YES completion:then];
+          }
+          @end
+          IB_FILE_END
           cat > "$RUNNER_TEMP/patch_launcher.py" <<'IB_PY_END'
           import sys
           p=sys.argv[1]
@@ -3078,6 +3599,146 @@ jobs:
           open(p,'w').write(s)
           IB_PY_END
           python3 -I "$RUNNER_TEMP/patch_launcher.py" src/launcher_ios.mm
+          cat > "$RUNNER_TEMP/patch_launcher_resolution.py" <<'IB_PY2_END'
+          # Adds a fifth, "Custom" choice to the launcher's Resolution row (Graphics): a popup for a width and a height
+          # (custom_resolution_ui.h; the checking is custom_resolution.h). Exact-string replacements on src/launcher_ios.mm:
+          # each target must occur exactly once, so the build stops here, loudly, if upstream changed it.
+          # Run after patch_launcher.py (nothing here touches what that one edits).
+          import sys
+          p = sys.argv[1]
+          s = open(p).read()
+
+          def rep(old, new):
+              global s
+              assert s.count(old) == 1, "expected exactly one of: " + old
+              s = s.replace(old, new)
+
+          # The pure logic, and the popup (a header: the file list in CMake stays as it is).
+          rep('#include "launcher_options.h"\n', '#include "launcher_options.h"\n#include "custom_resolution.h"\n')
+          rep('#if !TARGET_OS_TV\n@interface LpmShaderProgress : UIViewController',
+              '#if !TARGET_OS_TV\n#include "custom_resolution_ui.h"\n@interface LpmShaderProgress : UIViewController')
+
+          # The keys, and the saved size.
+          rep('// GTAIV_FPS_LIMIT for a stored frame limit (0: none).', '''// IosResolution's fifth choice (index 4): the size the player typed, kept in two more keys. The four presets
+          // (0-3) are as they were.
+          NSString* const kIosCustomWidthKey = @"IosCustomWidth";
+          NSString* const kIosCustomHeightKey = @"IosCustomHeight";
+          constexpr NSInteger kCustomResolutionIndex = 4;
+
+          // The screen's native size in pixels, long side first (the same bounds Resolutions() starts from).
+          [[maybe_unused]] gtaiv::customres::Screen LpmNativeScreen() {
+            const CGSize size = UIScreen.mainScreen.nativeBounds.size;
+            gtaiv::customres::Screen screen;
+            screen.long_side = std::max(size.width, size.height);
+            screen.short_side = std::min(size.width, size.height);
+            return screen;
+          }
+
+          // The saved custom size, if there is one and it is still a good one (even, in range for this screen).
+          [[maybe_unused]] bool LpmSavedCustom(NSUserDefaults* d, int* w, int* h) {
+            if (![d objectForKey:kIosCustomWidthKey] || ![d objectForKey:kIosCustomHeightKey]) return false;
+            const NSInteger sw = [d integerForKey:kIosCustomWidthKey], sh = [d integerForKey:kIosCustomHeightKey];
+            if (!gtaiv::customres::SavedIsValid(sw, sh, LpmNativeScreen())) return false;
+            *w = int(sw);
+            *h = int(sh);
+            return true;
+          }
+
+          // The fifth segment's title: the saved size, or "Custom" until there is one.
+          [[maybe_unused]] NSString* LpmCustomTitle(NSUserDefaults* d) {
+            int w = 0, h = 0;
+            return LpmSavedCustom(d, &w, &h) ? @(gtaiv::customres::SizeText(w, h).c_str()) : @"Custom";
+          }
+
+          // GTAIV_FPS_LIMIT for a stored frame limit (0: none).''')
+
+          # The Resolution row: a fifth segment.
+          rep('  for (const Resolution& r : Resolutions()) [res addObject:r.title];\n',
+              '  for (const Resolution& r : Resolutions()) [res addObject:r.title];\n'
+              '  [res addObject:LpmCustomTitle(NSUserDefaults.standardUserDefaults)];  // the fifth: Custom\n')
+
+          # The row's control: one that also reports a second tap on the selected Custom segment.
+          rep('''  UISegmentedControl* seg = [[UISegmentedControl alloc] initWithItems:items];
+            seg.selectedSegmentIndex = std::clamp<NSInteger>(value, 0, NSInteger(items.count) - 1);''',
+              '''  UISegmentedControl* seg;
+            if ([key isEqualToString:kIosResolutionKey]) {
+              LpmResolutionSegmented* resolution = [[LpmResolutionSegmented alloc] initWithItems:items];
+              resolution.repeatSegment = kCustomResolutionIndex;
+              seg = resolution;
+            } else {
+              seg = [[UISegmentedControl alloc] initWithItems:items];
+            }
+            seg.selectedSegmentIndex = std::clamp<NSInteger>(value, 0, NSInteger(items.count) - 1);''')
+
+          # Choosing Custom opens the popup and saves nothing until Apply.
+          rep('''- (void)segmented:(UISegmentedControl*)seg {
+            NSString* key = seg.accessibilityIdentifier;
+          ''', '''// The Custom segment: a popup for the size (custom_resolution_ui.h). Apply saves it and selects the segment;
+          // Cancel puts the row back as it was saved (nothing is saved before Apply).
+          - (void)askCustomResolution {
+            if (self.presentedViewController) return;
+            int w = 0, h = 0;
+            const Resolution& smallest = Resolutions()[0];
+            if (!LpmSavedCustom(_d, &w, &h)) {
+              w = smallest.w;
+              h = smallest.h;
+            }
+            const gtaiv::customres::Screen screen = LpmNativeScreen();
+            LpmCustomResolution* popup = [LpmCustomResolution new];
+            popup.initialWidth = w;
+            popup.initialHeight = h;
+            popup.smallestWidth = smallest.w;
+            popup.smallestHeight = smallest.h;
+            popup.screenLong = screen.long_side;
+            popup.screenShort = screen.short_side;
+            NSUserDefaults* d = _d;
+            __weak LpmLauncher* weak = self;
+            popup.applyHandler = ^(int chosenWidth, int chosenHeight) {
+              [d setInteger:chosenWidth forKey:kIosCustomWidthKey];
+              [d setInteger:chosenHeight forKey:kIosCustomHeightKey];
+              [d setInteger:kCustomResolutionIndex forKey:kIosResolutionKey];
+              [weak.table reloadSections:[NSIndexSet indexSetWithIndex:kGraphics] withRowAnimation:UITableViewRowAnimationNone];
+            };
+            popup.cancelHandler = ^{
+              [weak.table reloadSections:[NSIndexSet indexSetWithIndex:kGraphics] withRowAnimation:UITableViewRowAnimationNone];
+            };
+            popup.modalPresentationStyle = UIModalPresentationOverFullScreen;
+            popup.modalTransitionStyle = UIModalTransitionStyleCrossDissolve;
+            [self presentViewController:popup animated:YES completion:nil];
+          }
+
+          - (void)segmented:(UISegmentedControl*)seg {
+            NSString* key = seg.accessibilityIdentifier;
+            if ([key isEqualToString:kIosResolutionKey] && seg.selectedSegmentIndex == kCustomResolutionIndex) {
+              [self askCustomResolution];
+              return;
+            }
+          ''')
+
+          # What the game is started with.
+          rep('''    const auto& resolutions = Resolutions();
+              const Resolution& r = resolutions[std::clamp<NSInteger>([d integerForKey:kIosResolutionKey], 0, NSInteger(resolutions.size()) - 1)];
+              *launcher_args = {"-width", std::to_string(r.w), "-height", std::to_string(r.h)};
+          ''', '''    const auto& resolutions = Resolutions();
+              NSInteger chosen = [d integerForKey:kIosResolutionKey];
+              int custom_w = 0, custom_h = 0;
+              if (chosen == kCustomResolutionIndex && LpmSavedCustom(d, &custom_w, &custom_h)) {
+                // The player's own size. An iPhone gives the game its sizes as a display-mode list (IosPhoneDisplay,
+                // read before this launcher runs): this one joins that list.
+                *launcher_args = {"-width", std::to_string(custom_w), "-height", std::to_string(custom_h)};
+                if (IsPhone()) {
+                  const char* modes = std::getenv("GTAIV_DISPLAY_EXTRA_MODES");
+                  setenv("GTAIV_DISPLAY_EXTRA_MODES", gtaiv::customres::WithMode(modes ? modes : "", custom_w, custom_h).c_str(), 1);
+                }
+              } else {
+                if (chosen == kCustomResolutionIndex) chosen = 1;  // Custom with no good size saved: the default choice
+                const Resolution& r = resolutions[std::clamp<NSInteger>(chosen, 0, NSInteger(resolutions.size()) - 1)];
+                *launcher_args = {"-width", std::to_string(r.w), "-height", std::to_string(r.h)};
+              }
+          ''')
+          open(p, 'w').write(s)
+          IB_PY2_END
+          python3 -I "$RUNNER_TEMP/patch_launcher_resolution.py" src/launcher_ios.mm
           git status --short
           echo "input bridge: installed"
 
@@ -4439,6 +5100,245 @@ jobs:
           IB_TEST3_END
           clang++ -std=c++20 -Isrc "$RUNNER_TEMP/touch_tests/exit_record_test.cpp" -o "$RUNNER_TEMP/touch_tests/exit_run"
           "$RUNNER_TEMP/touch_tests/exit_run"
+          cat > "$RUNNER_TEMP/touch_tests/custom_resolution_test.cpp" <<'IB_TEST4_END'
+          // Unit tests for the launcher's custom resolution (src/custom_resolution.h): plain C++, no UIKit, no device.
+          // They cover what is typed, validated and described. They do NOT cover the popup, the segmented control or
+          // what the game does with the size: those are only checked on a device.
+          #include <cstdio>
+          #include <string>
+          #include <utility>
+
+          #include "custom_resolution.h"
+
+          using namespace gtaiv::customres;
+
+          static int g_run = 0, g_fail = 0;
+          #define CHECK(c)                                         \
+            do {                                                   \
+              g_run++;                                             \
+              if (!(c)) {                                          \
+                g_fail++;                                          \
+                std::printf("FAIL line %d: %s\n", __LINE__, #c);   \
+              }                                                    \
+            } while (0)
+
+          // An iPhone-like screen (landscape, native pixels) and an iPad-like one.
+          static const Screen kPhone{2622, 1206};
+          static const Screen kPad{2732, 2048};
+
+          static void TestParse() {
+            long v = -1;
+            CHECK(ParseDimension("800", &v) && v == 800);
+            CHECK(ParseDimension("  640 ", &v) && v == 640);
+            CHECK(ParseDimension("0", &v) && v == 0);
+            CHECK(!ParseDimension("", &v));
+            CHECK(!ParseDimension("   ", &v));
+            CHECK(!ParseDimension("12a", &v));
+            CHECK(!ParseDimension("-5", &v));
+            CHECK(!ParseDimension("+5", &v));
+            CHECK(!ParseDimension("8.5", &v));
+            CHECK(!ParseDimension("1 2", &v));
+            CHECK(!ParseDimension("١٢٣", &v));              // non-ASCII digits
+            CHECK(ParseDimension("999999999", &v) && v == 999999999);
+            CHECK(!ParseDimension("1000000000", &v));      // ten digits: no overflow
+            CHECK(!ParseDimension("99999999999999999999", &v));
+          }
+
+          static void TestRounding() {
+            CHECK(RoundDownEven(800) == 800);
+            CHECK(RoundDownEven(801) == 800);
+            CHECK(RoundDownEven(321) == 320);
+            CHECK(RoundDownEven(1) == 0);
+          }
+
+          static void TestFormat() {
+            CHECK(FormatThousands(0) == "0");
+            CHECK(FormatThousands(999) == "999");
+            CHECK(FormatThousands(1000) == "1,000");
+            CHECK(FormatThousands(480000) == "480,000");
+            CHECK(FormatThousands(2073600) == "2,073,600");
+            CHECK(FormatThousands(1234567890123LL) == "1,234,567,890,123");
+            CHECK(SizeText(800, 600) == "800×600");
+          }
+
+          static void TestAspect() {
+            CHECK(AspectText(800, 600) == "4:3");
+            CHECK(AspectText(1920, 1080) == "16:9");
+            CHECK(AspectText(1280, 720) == "16:9");
+            CHECK(AspectText(1000, 1000) == "1:1");
+            CHECK(AspectText(2560, 1080) == "2.37:1");     // 64:27 is not simple
+            CHECK(AspectText(1388, 642) == "2.16:1");      // 694:321
+            CHECK(AspectText(1280, 800) == "8:5");
+            CHECK(AspectText(2048, 1536) == "4:3");
+            CHECK(AspectText(600, 800) == "3:4");
+            CHECK(AspectText(0, 100) == "");
+          }
+
+          static void TestWeight() {
+            // The mockup: 800x600 against the smallest preset 1388x642.
+            CHECK(WeightText(800, 600, 1388, 642) == "About 46% lighter than 1388×642");
+            CHECK(WeightText(1920, 1080, 1388, 642) == "About 133% heavier than 1388×642");
+            CHECK(WeightText(1388, 642, 1388, 642) == "About the same weight as 1388×642");
+            CHECK(WeightText(1390, 642, 1388, 642) == "About the same weight as 1388×642");  // 0.14%: rounds to 0
+            CHECK(WeightText(1000, 1000, 2000, 1000) == "About 50% lighter than 2000×1000");
+            CHECK(WeightText(2000, 2000, 1000, 1000) == "About 300% heavier than 1000×1000");
+            CHECK(WeightText(0, 600, 1388, 642) == "");
+          }
+
+          static void TestLimits() {
+            const Limits l = LimitsFor(kPhone);
+            CHECK(l.min_side == 320 && l.max_side == 5244 && l.max_pixels == (long long)(4.0 * 2622 * 1206));
+            CHECK(l.max_side % 2 == 0);
+            const Limits p = LimitsFor(kPad);
+            CHECK(p.max_side == 5464);
+            CHECK(LimitsFor(Screen{2621.5, 1206}).max_side % 2 == 0);
+          }
+
+          static void TestValidate() {
+            Check c = Validate("800", "600", kPhone);
+            CHECK(c.ok && c.w == 800 && c.h == 600 && c.error.empty());
+
+            // Rounded down to even.
+            c = Validate("801", "601", kPhone);
+            CHECK(c.ok && c.w == 800 && c.h == 600);
+            c = Validate("1279", "719", kPhone);
+            CHECK(c.ok && c.w == 1278 && c.h == 718);
+            c = Validate(" 1280 ", "720", kPhone);
+            CHECK(c.ok && c.w == 1280);
+
+            // Empty or not numbers: a message, nothing saved.
+            for (auto pr : {std::pair<const char*, const char*>{"", "600"}, {"800", ""}, {"", ""}, {"  ", "600"}}) {
+              c = Validate(pr.first, pr.second, kPhone);
+              CHECK(!c.ok && c.error == "Enter a width and a height." && c.w == 0 && c.h == 0);
+            }
+            for (auto pr : {std::pair<const char*, const char*>{"abc", "600"}, {"800", "6x0"}, {"-800", "600"}, {"8.5", "600"}, {"8 0", "600"}}) {
+              c = Validate(pr.first, pr.second, kPhone);
+              CHECK(!c.ok && c.error == "Use whole numbers only (digits 0-9).");
+            }
+
+            // The range.
+            c = Validate("319", "600", kPhone);
+            CHECK(!c.ok && c.error == "Width must be at least 320.");
+            c = Validate("800", "319", kPhone);
+            CHECK(!c.ok && c.error == "Height must be at least 320.");
+            c = Validate("0", "600", kPhone);
+            CHECK(!c.ok);
+            c = Validate("320", "320", kPhone);
+            CHECK(c.ok && c.w == 320 && c.h == 320);
+            c = Validate("321", "321", kPhone);
+            CHECK(c.ok && c.w == 320 && c.h == 320);
+            c = Validate("5245", "600", kPhone);
+            CHECK(!c.ok && c.error == "Width can be at most 5244 on this screen.");
+            c = Validate("800", "5246", kPhone);
+            CHECK(!c.ok && c.error == "Height can be at most 5244 on this screen.");
+            c = Validate("1000000000", "600", kPhone);  // ten digits
+            CHECK(!c.ok);
+            c = Validate("999999999", "600", kPhone);   // no overflow, only too large
+            CHECK(!c.ok && c.error.find("at most 5244") != std::string::npos);
+
+            // Pixels in all: 4x the screen's.
+            c = Validate("5244", "5244", kPhone);
+            CHECK(!c.ok && c.error.find("Too many pixels") != std::string::npos && c.w == 0 && c.h == 0);
+            c = Validate("3840", "2160", kPhone);  // 4K: 8.3 M of 12.6 M
+            CHECK(c.ok && c.w == 3840 && c.h == 2160);
+            c = Validate("5244", "2412", kPhone);  // 2x each side: exactly the limit's neighbourhood
+            CHECK(c.ok);
+
+            // The same on an iPad.
+            c = Validate("2732", "2048", kPad);
+            CHECK(c.ok);
+            c = Validate("1920", "1080", kPad);
+            CHECK(c.ok);
+          }
+
+          static void TestSaved() {
+            CHECK(SavedIsValid(800, 600, kPhone));
+            CHECK(!SavedIsValid(0, 0, kPhone));
+            CHECK(!SavedIsValid(801, 600, kPhone));   // saved values are even
+            CHECK(!SavedIsValid(800, 599, kPhone));
+            CHECK(!SavedIsValid(318, 600, kPhone));
+            CHECK(!SavedIsValid(-800, 600, kPhone));
+            CHECK(!SavedIsValid(9000, 600, kPhone));
+            // A size saved on a bigger screen is refused on a smaller one.
+            CHECK(SavedIsValid(5000, 2000, kPad));
+            CHECK(!SavedIsValid(5000, 5000, kPad));
+          }
+
+          static void TestDescribe() {
+            // The mockup: 800 x 600 on a phone, smallest preset 1388 x 642.
+            Info i = Describe("800", "600", kPhone, 1388, 642);
+            CHECK(i.has_numbers && i.w == 800 && i.h == 600);
+            CHECK(i.summary == "480,000 pixels · 4:3");
+            CHECK(i.weight == "About 46% lighter than 1388×642");
+            CHECK(i.bars && !i.memory && !i.bigger);
+
+            // The shown size is the one that would be saved.
+            i = Describe("801", "601", kPhone, 1388, 642);
+            CHECK(i.w == 800 && i.h == 600 && i.summary == "480,000 pixels · 4:3");
+
+            // Not numbers yet: nothing to show.
+            CHECK(!Describe("", "600", kPhone, 1388, 642).has_numbers);
+            CHECK(!Describe("80", "abc", kPhone, 1388, 642).has_numbers);
+            CHECK(!Describe("1", "600", kPhone, 1388, 642).has_numbers);
+
+            // A size with the screen's own aspect has no bars; a native size is not memory risk, nor bigger than the screen.
+            i = Describe("2622", "1206", kPhone, 1388, 642);
+            CHECK(!i.bars && !i.memory && !i.bigger);
+            i = Describe("1388", "642", kPhone, 1388, 642);
+            CHECK(!i.bars);
+
+            // Over the screen: memory and the game's menu.
+            i = Describe("3840", "2160", kPhone, 1388, 642);
+            CHECK(i.memory && i.bigger && i.bars);
+            i = Describe("2622", "1500", kPhone, 1388, 642);  // 1.24x the native pixels: not yet a risk
+            CHECK(!i.memory && i.bigger);
+            i = Describe("2622", "1520", kPhone, 1388, 642);  // 1.25x and a little: a risk
+            CHECK(i.memory);
+            i = Describe("2000", "1000", kPhone, 1388, 642);
+            CHECK(!i.memory && !i.bigger);
+
+            // The extremes do not overflow.
+            i = Describe("999999999", "999999999", kPhone, 1388, 642);
+            CHECK(i.has_numbers && i.memory && i.bigger);
+          }
+
+          static void TestBars() {
+            CHECK(LeavesBars(800, 600, kPhone));
+            CHECK(LeavesBars(1920, 1080, kPhone));
+            CHECK(!LeavesBars(2622, 1206, kPhone));
+            CHECK(!LeavesBars(1388, 642, kPhone));         // within 2%
+            CHECK(!LeavesBars(2048, 1536, kPad));          // the iPad's own 4:3
+            CHECK(LeavesBars(1920, 1080, kPad));
+            CHECK(!LeavesBars(0, 0, kPhone) && !LeavesBars(800, 600, Screen{}));
+          }
+
+          static void TestModes() {
+            CHECK(WithMode("", 800, 600) == "800x600");
+            CHECK(WithMode("1311x603,1748x804", 800, 600) == "1311x603,1748x804,800x600");
+            CHECK(WithMode("1311x603,800x600", 800, 600) == "1311x603,800x600");         // once
+            CHECK(WithMode("800x600,1311x603", 800, 600) == "800x600,1311x603");
+            CHECK(WithMode("1800x600", 800, 600) == "1800x600,800x600");                 // not a suffix match
+            CHECK(WithMode("800x6000", 800, 600) == "800x6000,800x600");                 // nor a prefix match
+          }
+
+          int main() {
+            TestParse();
+            TestRounding();
+            TestFormat();
+            TestAspect();
+            TestWeight();
+            TestLimits();
+            TestValidate();
+            TestSaved();
+            TestDescribe();
+            TestBars();
+            TestModes();
+            std::printf("%d checks, %d failed\n", g_run, g_fail);
+            return g_fail ? 1 : 0;
+          }
+          IB_TEST4_END
+          clang++ -std=c++20 -Isrc "$RUNNER_TEMP/touch_tests/custom_resolution_test.cpp" -o "$RUNNER_TEMP/touch_tests/custom_resolution_run"
+          "$RUNNER_TEMP/touch_tests/custom_resolution_run"
 
       - name: Lifter (Mac build, first pass)
         working-directory: lpm
