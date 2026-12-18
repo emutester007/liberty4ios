@@ -1286,7 +1286,11 @@ jobs:
             TapClassifier _tap;  // menus, keyboard + mouse: a tap is a click where the finger was
             ClickSeq _click;     // the left click of a tap, waiting for its release
             // DEBUG (tap diagnostics, to be removed): counters and the last tap's numbers, shown in a small label.
-            int _dBegan = 0, _dElig = 0, _dTap = 0, _dClick = 0, _dUps = 0;
+            int _dBegan;  // (one per line: an ivar list takes no initializers)
+            int _dElig;
+            int _dTap;
+            int _dClick;
+            int _dUps;
             NSString* _dUp;     // the last lift: distance, time, phase
             NSString* _dClickInfo;  // the last click: view, window, target, pointer
             UILabel* _dLabel;
