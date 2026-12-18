@@ -135,40 +135,32 @@ jobs:
           sed -i '' 's/sc\.reactiveMaskTextureUsage/sc.reactiveTextureUsage/' "$f"
           ! grep -n 'reactiveMaskTextureUsage' "$f"
 
-      - name: PROBE (read-only) how the sources read game memory and the mouse
+      - name: PROBE 2 (read-only) the mouse path and the guest-memory reader
         if: ${{ inputs.probe_memory_api }}
         working-directory: lpm
         run: |
-          # Prints, never edits. Stops the run at the end on purpose (exit 1) so no build time is spent.
-          X=vendor/x86recomp
-          echo "::group::pins"
-          git log -1 --oneline || true
-          echo "X86RECOMP pin: $(cat X86RECOMP)"
-          git -C "$X" log -1 --oneline || true
-          echo "::endgroup::"
-          echo "::group::1. who calls GtaivTouchContext (the game state the touch code is told)"
-          grep -rn "GtaivTouchContext" src "$X/src" 2>/dev/null | head -20 || true
-          echo "::endgroup::"
-          for f in $(grep -rl "GtaivTouchContext(" src 2>/dev/null | grep -v touch_ios | head -3); do
-            echo "::group::1b. $f around the call (60 lines before, 15 after)"
-            n=$(grep -n "GtaivTouchContext(" "$f" | head -1 | cut -d: -f1)
-            a=$((n>60 ? n-60 : 1)); sed -n "${a},$((n+15))p" "$f"
+          # Prints exact line ranges of the pinned sources, never edits. Stops the run on purpose (exit 1).
+          X=vendor/x86recomp/src/runtime
+          show() {  # file from to
+            echo "::group::$1 lines $2-$3"
+            if [ -f "$1" ]; then sed -n "$2,$3p" "$1" | awk -v o=$(( $2 - 1 )) '{print (NR+o) ": " $0}' || true; else echo "(missing: $1)"; fi
             echo "::endgroup::"
-          done
-          echo "::group::2. guest memory accessors (names only, first 60 hits)"
-          grep -rnE "guest_(mem|ptr|addr|base)|mem_base|g_mem\b|GUEST_BASE|read_?u?(8|16|32)\b|Read(U|I)?(8|16|32)\(|load(8|16|32)\(|rd32|ReadGuest|guest_to_host|host_ptr" src "$X/src" "$X/include" 2>/dev/null | head -60 || true
+          }
+          show src/native.h 1 70
+          show $X/guest_memory.h 1 120
+          show src/community_fixes.cpp 335 360
+          show src/community_fixes.cpp 445 458
+          show src/camera_controls.cpp 40 75
+          show src/bench.cpp 100 175
+          show $X/hle/user32_window.cpp 535 625
+          show $X/hle/user32_window.cpp 940 1000
+          show $X/hle/user32_window.cpp 1030 1050
+          show $X/hle/user32_window.cpp 2450 2520
+          echo "::group::dinput8.cpp mouse lines"
+          grep -nE "mouse|Mouse|DIMOFS|lX|lY|GetDeviceState|GetDeviceData" $X/hle/dinput8.cpp | head -70 || true
           echo "::endgroup::"
-          echo "::group::3. runtime headers (the public surface)"
-          find "$X" -maxdepth 4 \( -name "*.h" -o -name "*.hpp" \) -path "*runtime*" 2>/dev/null | head -60 || true
-          echo "::endgroup::"
-          echo "::group::4. cursor, mouse, DirectInput"
-          grep -rnE "GetCursorPos|SetCursorPos|ClipCursor|DirectInput|DIMOUSE|dinput|DIDEVICE|SDL_GetRelativeMouseState|SDL_GetMouseState|SDL_EVENT_MOUSE_MOTION|xrel|yrel|SDL_WarpMouse|RelativeMouse" src "$X/src" 2>/dev/null | head -80 || true
-          echo "::endgroup::"
-          echo "::group::5. the candidate range"
-          grep -rniE "0x0?17945[0-9a-f]{2}|17945b0|17945e0" src "$X" tools 2>/dev/null | head -20 || true
-          echo "(no lines above: the range is not named anywhere in these sources)"
-          echo "::endgroup::"
-          echo "::error::PROBE finished. This stop is intentional: read the groups above, then run again with probe_memory_api off."
+          show $X/hle/dinput8.cpp 104 116
+          echo "::error::PROBE 2 finished. This stop is intentional: read the groups above, then run again with probe_memory_api off."
           exit 1
 
       - name: Touch controls (keyboard + mouse, Xbox 360) and readout
