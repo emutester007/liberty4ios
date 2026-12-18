@@ -788,6 +788,115 @@ jobs:
             int code_[4] = {0, 0, 0, 0};  // the key each direction (up, left, down, right) holds now; 0: none
           };
 
+
+          // ---- Keyboard + mouse in the menus: a tap moves the pointer there and clicks ----
+          // Plain C++ like the rest of the model: the view feeds it its touches and reads back what to do.
+
+          // A tap is a finger that stayed put (under kTapSlop points) and lifted quickly (under kTapMaxSeconds).
+          // Anything else is a drag, and a drag is the stick as it always was. The slop stays well under what
+          // the stick's hysteresis needs to press an arrow key (0.45 of its radius, and the radius is 50 points at
+          // the least), so a tap never moves the stick: kTapSlop < 0.45 * 50.
+          constexpr float kTapSlop = 10.f;
+          constexpr double kTapMaxSeconds = 0.3;
+
+          class TapClassifier {
+           public:
+            // A finger went down. Only the first one, with no other finger on the screen, can be a tap; a later one
+            // cancels it (and is none itself). `eligible`: the finger is on no button, in the menu, not editing.
+            void Down(const void* id, float x, float y, double t, bool eligible) {
+              if (fingers_ > 0) {
+                cand_ = false;
+              } else if (eligible) {
+                cand_ = true;
+                id_ = id;
+                x0_ = x;
+                y0_ = y;
+                t0_ = t;
+              }
+              fingers_++;
+            }
+            // The finger moved: past the slop it is a drag, for good (coming back does not make it a tap).
+            void Move(const void* id, float x, float y) {
+              if (cand_ && id == id_ && Far(x, y)) cand_ = false;
+            }
+            // The finger lifted: true if it was a tap (the lift's place and time count too).
+            bool Up(const void* id, float x, float y, double t) {
+              bool tap = false;
+              if (cand_ && id == id_) tap = !Far(x, y) && t - t0_ >= 0 && t - t0_ < kTapMaxSeconds;
+              if (cand_ && id == id_) cand_ = false;
+              if (fingers_ > 0) fingers_--;
+              return tap;
+            }
+            // Nothing is a tap now (a lifecycle event, a new screen): every finger is forgotten too.
+            void Cancel() {
+              cand_ = false;
+              fingers_ = 0;
+            }
+            // The candidate alone is dropped (the screen is no longer a menu); the fingers stay counted.
+            void Drop() { cand_ = false; }
+            bool Candidate() const { return cand_; }
+            int Fingers() const { return fingers_; }
+
+           private:
+            bool Far(float x, float y) const {
+              const float dx = x - x0_, dy = y - y0_;
+              return dx * dx + dy * dy >= kTapSlop * kTapSlop;
+            }
+            bool cand_ = false;
+            const void* id_ = nullptr;
+            float x0_ = 0, y0_ = 0;
+            double t0_ = 0;
+            int fingers_ = 0;
+          };
+
+          // A point of the view in the game window's space (SDL's: the units SDL_GetWindowSize gives), clamped
+          // into 0..w-1 and 0..h-1 like the pointer is. False if a size is not positive.
+          struct WindowPoint {
+            float x = 0, y = 0;
+          };
+          inline bool MapViewToWindow(float vx, float vy, float viewW, float viewH, float winW, float winH, WindowPoint* out) {
+            if (!(viewW > 0) || !(viewH > 0) || !(winW >= 1) || !(winH >= 1)) return false;
+            auto fit = [](float v, float view, float win) {
+              const float m = v / view * win;
+              return std::min(std::max(m, 0.f), win - 1.f);
+            };
+            out->x = fit(vx, viewW, winW);
+            out->y = fit(vy, viewH, winH);
+            return true;
+          }
+
+          // The click of a tap: down now, up after kClickHoldSeconds AND kClickHoldFrames frames, because the game
+          // may poll the button. The up is never due before the down; Clear() (a drain) forgets a pending up.
+          constexpr double kClickHoldSeconds = 0.07;
+          constexpr int kClickHoldFrames = 2;
+
+          class ClickSeq {
+           public:
+            bool Pending() const { return pending_; }
+            // The down was sent at `t`.
+            void Pressed(double t) {
+              pending_ = true;
+              t0_ = t;
+              frames_ = 0;
+            }
+            // One frame went by: true when the up is due (and the click is over).
+            bool Frame(double t) {
+              if (!pending_) return false;
+              frames_++;
+              if (frames_ >= kClickHoldFrames && t - t0_ >= kClickHoldSeconds) {
+                pending_ = false;
+                return true;
+              }
+              return false;
+            }
+            void Clear() { pending_ = false; }
+
+           private:
+            bool pending_ = false;
+            double t0_ = 0;
+            int frames_ = 0;
+          };
+
           }  // namespace gtaiv::touch
           IB_FILE_END
           cat > src/touch_options.h <<'IB_FILE_END'
@@ -809,7 +918,6 @@ jobs:
           NSString* const kReadoutStatusKey = @"ReadoutStatus";        // heat, battery, low power
           NSString* const kReadoutCornerKey = @"ReadoutCorner";        // TL, TR, BL, BR
           NSString* const kReadoutSizeKey = @"ReadoutSize";            // S, M, L
-          NSString* const kTouchSkinKey = @"IosTouchSkin";             // button skin: 0 Classic (the flat colours and words), 1 Asphalt, 2 Concrete (touch_skin.h)
           NSString* const kTouchLayoutDataKey = @"TouchLayoutXbox";    // the edited Xbox 360 gamepad layouts (text)
           NSString* const kTouchLayoutDataKmKey = @"TouchLayoutDataKM";  // the edited keyboard and mouse layouts
 
@@ -827,7 +935,7 @@ jobs:
               kTouchLayoutModeKey : @0, kTouchOpacityKey : @1,
               kTouchSizeKey : phone ? @0 : @1, kTouchStickSizeKey : @1, kTouchLookSpeedKey : @1,
               kTouchHapticsKey : @1, kTouchEditButtonKey : @1, kReadoutFpsKey : @0, kReadoutStatusKey : @0,
-              kReadoutCornerKey : @2, kReadoutSizeKey : @1, kTouchSkinKey : @0
+              kReadoutCornerKey : @2, kReadoutSizeKey : @1
             }];
           }
 
@@ -845,7 +953,6 @@ jobs:
                 @[ @"Button opacity", kTouchOpacityKey, @[ @"20%", @"40%", @"60%", @"80%" ] ],
                 @[ @"Button size", kTouchSizeKey, @[ @"Small", @"Normal", @"Large" ] ],
                 @[ @"Move stick size", kTouchStickSizeKey, @[ @"Small", @"Normal", @"Large" ] ],
-                @[ @"Button skin", kTouchSkinKey, @[ @"Classic", @"Asphalt", @"Concrete" ] ],
               ] ],
               @[ @"Readout", @[
                 @[ @"FPS counter", kReadoutFpsKey, @[ @"Off", @"On" ] ],
@@ -885,7 +992,6 @@ jobs:
 
           #include "touch_model.h"
           #include "touch_options.h"
-          #include "touch_skin.h"
 
           using namespace gtaiv::touch;
 
@@ -906,7 +1012,6 @@ jobs:
             bool fps = false, status = false;
             int corner = 2;
             float font = 14;
-            int skin = 0;  // button skin (touch_skin.h): 0 Classic, the way the buttons have always been drawn
           };
           Settings g_s;
 
@@ -933,7 +1038,6 @@ jobs:
             s.status = [d integerForKey:kReadoutStatusKey] != 0;
             s.corner = std::clamp<int>(int([d integerForKey:kReadoutCornerKey]), 0, 3);
             s.font = pick(kReadoutSizeKey, kReadoutFonts, 3);
-            s.skin = skin::ValidSkin(long([d integerForKey:kTouchSkinKey]));
             return s;
           }
 
@@ -955,65 +1059,6 @@ jobs:
             NSUserDefaults* d = NSUserDefaults.standardUserDefaults;
             if (!l) [d removeObjectForKey:LayoutKey()];
             else [d setObject:@(Serialize(*l).c_str()) forKey:LayoutKey()];
-          }
-
-          // ---- Button skins (touch_skin.h): the plates and icons are PNGs in the app's Skins folder (rendered from the
-          // pack's SVG when the IPA is built). Each is read from disk once and kept: nothing is decoded while a finger
-          // is on the screen. A missing or unreadable file is remembered as missing, and its button is drawn Classic.
-
-          NSMutableDictionary* g_skinImages;  // name -> UIImage, or NSNull for one that could not be had
-
-          UIImage* SkinPng(NSString* name) {
-            if (!g_skinImages) g_skinImages = [NSMutableDictionary new];
-            id hit = g_skinImages[name];
-            if (hit) return hit == NSNull.null ? nil : hit;
-            const int scale = skin::PickScale(UIScreen.mainScreen.scale);
-            NSString* file = @(skin::FileName(name.UTF8String, scale).c_str());
-            NSString* path = [[NSBundle.mainBundle.resourcePath stringByAppendingPathComponent:@"Skins"] stringByAppendingPathComponent:file];
-            UIImage* raw = [UIImage imageWithContentsOfFile:path];
-            UIImage* img = raw.CGImage ? [UIImage imageWithCGImage:raw.CGImage scale:scale orientation:UIImageOrientationUp] : nil;
-            g_skinImages[name] = img ?: (id)NSNull.null;
-            return img;
-          }
-
-          // The plate of a shape: a template (tinted by tintColor); a rectangle's is stretched with its corners kept.
-          UIImage* SkinPlate(int shape) {
-            NSString* key = [@"plate:" stringByAppendingString:@(skin::PlateOf(shape))];
-            if (!g_skinImages) g_skinImages = [NSMutableDictionary new];
-            id hit = g_skinImages[key];
-            if (hit) return hit == NSNull.null ? nil : hit;
-            UIImage* base = SkinPng(@(skin::PlateOf(shape)));
-            UIImage* img = nil;
-            if (base) {
-              const CGFloat c = skin::kCapInset;
-              if (shape != kCircle) base = [base resizableImageWithCapInsets:UIEdgeInsetsMake(c, c, c, c) resizingMode:UIImageResizingModeStretch];
-              img = [base imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
-            }
-            g_skinImages[key] = img ?: (id)NSNull.null;
-            return img;
-          }
-
-          UIImage* SkinIcon(const char* icon) {
-            NSString* name = @(icon);
-            NSString* key = [@"icon:" stringByAppendingString:name];
-            if (!g_skinImages) g_skinImages = [NSMutableDictionary new];
-            id hit = g_skinImages[key];
-            if (hit) return hit == NSNull.null ? nil : hit;
-            UIImage* base = SkinPng(name);
-            UIImage* img = base ? [base imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate] : nil;
-            g_skinImages[key] = img ?: (id)NSNull.null;
-            return img;
-          }
-
-          // Reads every plate and icon the skin may ask for into the cache (they are small): called once, as the touch view is made.
-          void WarmSkin() {
-            for (int shape = 0; shape < kShapeCount; shape++) SkinPlate(shape);
-            for (const skin::LabelIcon& e : skin::kKeyboardMouseIcons) SkinIcon(e.icon);
-            for (const skin::LabelIcon& e : skin::kXbox360Icons) SkinIcon(e.icon);
-          }
-
-          UIColor* SkinColor(unsigned rgb, CGFloat alpha) {
-            return [UIColor colorWithRed:((rgb >> 16) & 255) / 255.0 green:((rgb >> 8) & 255) / 255.0 blue:(rgb & 255) / 255.0 alpha:alpha];
           }
 
           Sint16 Axis(CGFloat v) { return Sint16(std::clamp(v, -1.0, 1.0) * 32767); }
@@ -1227,6 +1272,7 @@ jobs:
               bool analog = false;  // on an on-screen analog stick (a button of the layout)
               bool idle = false;    // a second finger on a stick that another holds: it does nothing at all
               CGPoint start{}, at{}, last{}, grab{};
+              double time = 0;  // (DEBUG: when the finger went down)
             };
             std::unordered_map<void*, Track> _tracks;
             Owners _owners;  // which finger holds each stick
@@ -1236,9 +1282,15 @@ jobs:
             std::vector<char> _latched;
             std::vector<CGPoint> _defl;  // how far each analog stick is pushed, -1..1
             NSMutableArray* _nubs;       // each analog stick's thumb (NSNull for a button that is not one)
-            NSMutableArray* _plates;     // with a button skin: each button's plate (a UIImageView), else NSNull (that button is drawn Classic)
-            NSMutableArray* _icons;      // with a button skin: the icon on each plate (a UIImageView), else NSNull (the words stay)
             StickKeys _stick;  // keyboard + mouse's stick: which key each direction holds
+            TapClassifier _tap;  // menus, keyboard + mouse: a tap is a click where the finger was
+            ClickSeq _click;     // the left click of a tap, waiting for its release
+            // DEBUG (tap diagnostics, to be removed): counters and the last tap's numbers, shown in a small label.
+            int _dBegan = 0, _dElig = 0, _dTap = 0, _dClick = 0, _dUps = 0;
+            NSString* _dUp;     // the last lift: distance, time, phase
+            NSString* _dClickInfo;  // the last click: view, window, target, pointer
+            UILabel* _dLabel;
+            CFTimeInterval _dAt;
             int _ctx;  // the layout shown; -1: none yet
             UIView* _ring;
             UIView* _knob;
@@ -1274,9 +1326,6 @@ jobs:
               _buttons = [NSMutableArray array];
               _labels = [NSMutableArray array];
               _nubs = [NSMutableArray array];
-              _plates = [NSMutableArray array];
-              _icons = [NSMutableArray array];
-              if (g_s.skin != skin::kClassic) WarmSkin();  // (every plate and icon read once, now, so no touch waits for a file)
               _layouts = LoadLayouts();
               _ctx = -1;
               _sel = -1;
@@ -1352,85 +1401,13 @@ jobs:
           - (void)paint:(int)i {
             if (i < 0 || i >= int(_buttons.count) || i >= int([self curLayout].size())) return;
             const Button& b = [self curLayout][i];
+            UIColor* base = b.color ? [UIColor colorWithRed:((b.color >> 16) & 255) / 255.0 green:((b.color >> 8) & 255) / 255.0 blue:(b.color & 255) / 255.0 alpha:1]
+                                    : (b.main ? UIColor.systemOrangeColor : UIColor.blackColor);
             UIView* v = _buttons[i];
-            if (![self paintSkinned:i of:b]) {  // (a button with a skin is coloured through its plate and icon; the others as ever)
-              UIColor* base = b.color ? [UIColor colorWithRed:((b.color >> 16) & 255) / 255.0 green:((b.color >> 8) & 255) / 255.0 blue:(b.color & 255) / 255.0 alpha:1]
-                                      : (b.main ? UIColor.systemOrangeColor : UIColor.blackColor);
-              v.backgroundColor = [base colorWithAlphaComponent:[self isLit:i] ? [self pressedAlpha] : g_s.opacity];
-            }
+            v.backgroundColor = [base colorWithAlphaComponent:[self isLit:i] ? [self pressedAlpha] : g_s.opacity];
             const BOOL picked = _edit && i == _sel;
             v.layer.borderColor = UIColor.systemYellowColor.CGColor;
             v.layer.borderWidth = picked ? 3 : 0;
-          }
-
-          // ---- Button skins (touch_skin.h). Classic (the default) never gets here: every method below does
-          // nothing for a button that has no plate.
-
-          // With a skin, a button is: its view (clear, with the yellow outline of the editor), a plate under, the icon
-          // of its label on the plate. A button whose plate or size cannot be had stays Classic; one with no icon (a
-          // name of the player's own) keeps its words on the plate.
-          - (void)dress:(UIView*)v label:(UILabel*)l button:(const Button&)b hw:(CGFloat)hw hh:(CGFloat)hh {
-            UIImage* plateImage = g_s.skin == skin::kClassic ? nil : SkinPlate(b.shape);
-            if (!plateImage || !skin::CanSkin(2 * hw, 2 * hh)) {
-              [_plates addObject:NSNull.null];
-              [_icons addObject:NSNull.null];
-              return;
-            }
-            v.backgroundColor = UIColor.clearColor;
-            UIImageView* plate = [[UIImageView alloc] initWithImage:plateImage];
-            plate.userInteractionEnabled = NO;
-            [v insertSubview:plate atIndex:0];  // (under the words)
-            UIImageView* icon = nil;
-            if (const char* name = skin::IconOf(b, g_s.pad)) {
-              if (UIImage* image = SkinIcon(name)) {
-                icon = [[UIImageView alloc] initWithImage:image];
-                icon.userInteractionEnabled = NO;
-                icon.contentMode = UIViewContentModeScaleAspectFit;
-                [v insertSubview:icon aboveSubview:plate];
-              }
-            }
-            [_plates addObject:plate];
-            [_icons addObject:icon ?: (id)NSNull.null];
-          }
-
-          - (BOOL)hasPlate:(int)i {
-            return i >= 0 && i < int(_plates.count) && [_plates[i] isKindOfClass:UIImageView.class];
-          }
-
-          // The sizes of a skinned button's parts, from its view's: the plate's corners (the outline follows them), the
-          // icon in the middle, a stick's thumb the size of the dot in the stick icon.
-          - (void)placeSkin:(int)i {
-            if (![self hasPlate:i] || i >= int(_buttons.count) || i >= int([self curLayout].size())) return;
-            const Button& b = [self curLayout][i];
-            UIView* v = _buttons[i];
-            const CGSize s = v.bounds.size;
-            v.layer.cornerRadius = skin::CornerRadius(b.shape, s.width, s.height);
-            ((UIImageView*)_plates[i]).frame = v.bounds;
-            if (i < int(_icons.count) && [_icons[i] isKindOfClass:UIImageView.class]) {
-              const CGFloat side = skin::IconSide(s.width, s.height);
-              ((UIImageView*)_icons[i]).frame = CGRectMake((s.width - side) / 2, (s.height - side) / 2, side, side);
-            }
-            if (i < int(_nubs.count) && [_nubs[i] isKindOfClass:UIView.class]) {
-              UIView* nub = _nubs[i];
-              const CGFloat d = skin::StickDotSide(s.width, s.height);
-              nub.bounds = CGRectMake(0, 0, d, d);
-              nub.layer.cornerRadius = d / 2;
-              [self placeNub:i];
-            }
-          }
-
-          // The colours of a skinned button for its state: the plate's with the player's opacity (the icon and the words
-          // are not made fainter). NO: this button is not skinned, paint it Classic.
-          - (BOOL)paintSkinned:(int)i of:(const Button&)b {
-            if (![self hasPlate:i]) return NO;
-            const BOOL latched = i < int(_latched.size()) && _latched[i];
-            const skin::Look look = skin::LookOf(g_s.skin, skin::RoleOf(b, g_s.pad), skin::StateOf(latched, [self isLit:i]));
-            ((UIImageView*)_plates[i]).tintColor = SkinColor(look.plate, g_s.opacity);
-            UIColor* glyph = SkinColor(look.glyph, 1);
-            if (i < int(_icons.count) && [_icons[i] isKindOfClass:UIImageView.class]) ((UIImageView*)_icons[i]).tintColor = glyph;
-            if (i < int(_labels.count)) _labels[i].textColor = glyph;
-            if (i < int(_nubs.count) && [_nubs[i] isKindOfClass:UIView.class]) ((UIView*)_nubs[i]).backgroundColor = glyph;
-            return YES;
           }
 
           - (Layout&)curLayout {
@@ -1461,6 +1438,8 @@ jobs:
             _owners.Clear();
             std::fill(_latched.begin(), _latched.end(), 0);  // (the game lets go of what was latched too: no button stays lit)
             _stick = StickKeys();  // (LiftEverything let go of its keys)
+            _tap.Cancel();         // (no finger is a tap any more; the click's release was drained with the rest)
+            _click.Clear();
             std::fill(_defl.begin(), _defl.end(), CGPointMake(0, 0));
             for (size_t i = 0; i < _nubs.count && i < _defl.size(); i++) [self placeNub:int(i)];
             _tracks.clear();
@@ -1478,8 +1457,6 @@ jobs:
             NSString* name = Str(b.label);
             // (A stick shows no words in play; in the editor, what it is.)
             l.text = AnalogOf(b.bind) ? (_edit ? Str(ShortName(b.bind)) : @"") : _edit ? [NSString stringWithFormat:@"%@\n%@", name, Str(ShortName(b.bind))] : name;
-            // (With a skin, the icon says what the button is, in the editor too: the words only for a button with no icon.)
-            if (i < int(_icons.count) && [_icons[i] isKindOfClass:UIImageView.class]) l.text = @"";
           }
 
           - (void)showLayout:(int)ctx {
@@ -1493,8 +1470,6 @@ jobs:
             [_buttons removeAllObjects];
             [_labels removeAllObjects];
             [_nubs removeAllObjects];
-            [_plates removeAllObjects];
-            [_icons removeAllObjects];
             _ctx = ctx;
             _laidOutPlay = [self playRect];
             _latched.assign([self curLayout].size(), 0);
@@ -1516,7 +1491,6 @@ jobs:
               l.minimumScaleFactor = 0.5;
               // (Drawn at full strength: the circle's alpha is the button's, not the words'.)
               [v addSubview:l];
-              [self dress:v label:l button:b hw:hw hh:hh];
               if (AnalogOf(b.bind)) {  // a stick: a ring with a thumb in it, and no words
                 l.text = @"";
                 UIView* nub = [UIView new];
@@ -1533,7 +1507,6 @@ jobs:
               [self insertSubview:v belowSubview:_ring];
               [_buttons addObject:v];
               [_labels addObject:l];
-              [self placeSkin:int(_buttons.count) - 1];
             }
             for (size_t i = 0; i < _buttons.count; i++) [self styleButton:int(i)];
             [self layoutEditUI];
@@ -1548,6 +1521,7 @@ jobs:
               const CGPoint p = [touch locationInView:self];
               Track t;
               t.start = t.at = t.last = p;
+              t.time = touch.timestamp;
               const CGRect play = [self playRect];
               t.button = HitTest([self curLayout], float(p.x - play.origin.x), float(p.y - play.origin.y), float(play.size.width), float(play.size.height), g_s.size);
               if (_edit) {
@@ -1581,6 +1555,10 @@ jobs:
                 t.left = false;
                 t.idle = true;
               }
+              const bool eligible = !g_s.pad && _ctx == kMenu && t.button < 0 && !t.idle;
+              _dBegan++;
+              if (eligible) _dElig++;
+              _tap.Down((__bridge void*)touch, float(p.x), float(p.y), touch.timestamp, eligible);
               _tracks[(__bridge void*)touch] = t;
               if (t.analog) {
                 if (_haptic) [_haptic impactOccurred];
@@ -1613,6 +1591,7 @@ jobs:
               if (it == _tracks.end()) continue;
               Track& t = it->second;
               t.at = [touch locationInView:self];
+              _tap.Move((__bridge void*)touch, float(t.at.x), float(t.at.y));
               if (_edit) {
                 if (t.button >= 0 && t.button < int(_buttons.count) && t.button < int([self curLayout].size())) {  // (a button deleted under a second finger: the views are rebuilt on the next frame)
                   Button& b = [self curLayout][t.button];
@@ -1717,6 +1696,13 @@ jobs:
                 if (t.button >= 0) [self save];
                 continue;
               }
+              // A cancelled touch (the system took it) is never a tap; a lift is one if it stayed put and was quick.
+              const CGPoint lift = [touch locationInView:self];
+              const bool tap = _tap.Up((__bridge void*)touch, float(lift.x), float(lift.y), touch.timestamp) && touch.phase == UITouchPhaseEnded;
+              _dUps++;
+              _dUp = [NSString stringWithFormat:@"up d=%.0f dt=%.0fms ph=%d btn=%d idle=%d tap=%d", std::hypot(lift.x - t.start.x, lift.y - t.start.y), (touch.timestamp - t.time) * 1000, int(touch.phase), t.button, int(t.idle), int(tap)];
+              if (tap) _dTap++;
+              if (tap && !g_s.pad && _ctx == kMenu && t.button < 0 && !t.idle) [self clickAt:lift];
               if (t.analog) {
                 [self releaseAnalog:t.button];
               } else if (t.button >= 0 && t.button < int([self curLayout].size())) {
@@ -1735,6 +1721,51 @@ jobs:
           - (void)touchesEnded:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)event { [self end:touches]; }
           - (void)touchesCancelled:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)event { [self end:touches]; }
 
+          // A tap in a menu: the pointer goes where the finger was (one motion event) and the left button clicks there.
+          // The view's points are taken as the game window's (SDL_GetWindowSize is in points too, like ClampPointer
+          // uses): the overlay covers the window, so a point maps by the ratio of the two sizes.
+          - (void)clickAt:(CGPoint)p {
+            SDL_Window* win = GameWindow();
+            int w = 0, h = 0;
+            if (win) SDL_GetWindowSize(win, &w, &h);
+            const CGSize size = self.bounds.size;
+            WindowPoint to;
+            if (!MapViewToWindow(float(p.x), float(p.y), float(size.width), float(size.height), float(w), float(h), &to)) return;
+            const Bind left{kMouse, SDL_BUTTON_LEFT};
+            if (_click.Pending()) {  // (a tap on the heels of another: the last one lets go first)
+              [self fire:left down:false];
+              _click.Clear();
+            }
+            ClampPointer();
+            const float fromX = g_pointerX, fromY = g_pointerY;
+            PushMouseMove(to.x - g_pointerX, to.y - g_pointerY);  // (x, y: the target; xrel, yrel: how far it moved)
+            [self fire:left down:true];
+            _dClick++;
+            _dClickInfo = [NSString stringWithFormat:@"view %.0fx%.0f win %dx%d\nat %.0f,%.0f -> %.0f,%.0f\nptr %.0f,%.0f -> %.0f,%.0f", size.width, size.height, w, h, p.x, p.y, to.x, to.y, fromX, fromY, g_pointerX, g_pointerY];
+            _click.Pressed(CACurrentMediaTime());
+          }
+
+          // DEBUG: the tap numbers, in a label of its own (not the readout: that one is off unless a setting is on).
+          - (void)updateDebug {
+            const CFTimeInterval now = CACurrentMediaTime();
+            if (_dLabel && now - _dAt < 0.2) return;
+            _dAt = now;
+            if (!_dLabel) {
+              _dLabel = [UILabel new];
+              _dLabel.numberOfLines = 0;
+              _dLabel.userInteractionEnabled = NO;
+              _dLabel.backgroundColor = [UIColor colorWithWhite:0 alpha:0.6];
+              _dLabel.textColor = UIColor.greenColor;
+              _dLabel.font = [UIFont monospacedDigitSystemFontOfSize:10 weight:UIFontWeightRegular];
+              [self addSubview:_dLabel];
+            }
+            NSString* text = [NSString stringWithFormat:@"TAPDBG ctx=%d(menu=%d) pad=%d g_ctx=%d edit=%d\nbegan=%d elig=%d ups=%d tap=%d click=%d pend=%d\n%@\n%@", _ctx, int(kMenu), int(g_s.pad), g_context.load(), int(_edit), _dBegan, _dElig, _dUps, _dTap, _dClick, int(_click.Pending()), _dUp ?: @"up: -", _dClickInfo ?: @"click: -"];
+            _dLabel.text = text;
+            const CGSize fit = [_dLabel sizeThatFits:CGSizeMake(self.bounds.size.width * 0.6, 200)];
+            _dLabel.frame = CGRectMake(self.safeAreaInsets.left + 4, self.bounds.size.height - fit.height - 4, fit.width, fit.height);
+            [self bringSubviewToFront:_dLabel];
+          }
+
           // Each frame: the right layout for the moment, and, in keyboard + mouse, the camera: the distance
           // the swipes went since the last frame, as mouse motion.
           - (void)tick {
@@ -1750,6 +1781,10 @@ jobs:
                 else [self switchTo:want];
               }
             }
+            [self updateDebug];
+            // Menus, keyboard + mouse: the click of a tap lets go after its hold (a drained one is a no-op: Fire checks the Bus).
+            if (_ctx != kMenu || g_s.pad) _tap.Drop();
+            if (_click.Frame(CACurrentMediaTime())) [self fire:Bind{kMouse, SDL_BUTTON_LEFT} down:false];
             if (_edit) return;
             // The screen changed with a finger on the stick (play <-> a menu): its keys are the other set's now.
             if (before >= 0 && _ctx != before) [self refreshStick];
@@ -1905,16 +1940,6 @@ jobs:
             const Button& b = [self curLayout][i];
             float hw, hh;
             HalfSize(b.shape, float([self radiusOf:b]), &hw, &hh);
-            if (g_s.skin != skin::kClassic) {
-              // With a skin: a button whose shape or size now wants (or no longer has room for) a plate is dressed again
-              // (the layout is built anew on the next tick), else only its plate's image follows its shape.
-              const BOOL wants = SkinPlate(b.shape) != nil && skin::CanSkin(2 * hw, 2 * hh);
-              if (wants != [self hasPlate:i]) {
-                _ctx = -1;
-                return;
-              }
-              if (wants) ((UIImageView*)_plates[i]).image = SkinPlate(b.shape);
-            }
             const CGPoint c = [self placeOf:b];
             UIView* v = _buttons[i];
             v.frame = CGRectMake(c.x - hw, c.y - hh, 2 * hw, 2 * hh);
@@ -1928,7 +1953,6 @@ jobs:
               nub.layer.cornerRadius = hw * 0.4;
               [self placeNub:i];
             }
-            [self placeSkin:i];  // (with a skin: its plate, icon and corners to the new size and shape)
           }
 
           - (void)disarmReset {
@@ -2761,165 +2785,6 @@ jobs:
           }
           @end
           IB_FILE_END
-          # Button skins (Classic, Asphalt, Concrete): which skin, which colours, which icon: plain C++ (tested below).
-          # touch_ios.mm draws them. The artwork is rendered in the step after this one.
-          cat > src/touch_skin.h <<'IB_FILE_END'
-          // Button skins for the touch controls: which skin is chosen, which colours a button wears in which state,
-          // and which icon goes with which label. Pure C++ (no UIKit): touch_skin_test.cpp tests it on the runner.
-          // The drawing itself is touch_ios.mm. The artwork (plates and icons) is the Liberty Skins pack, rendered from
-          // SVG at build time into the app's Skins folder; skins.json is that pack's description, and the test checks
-          // that the tables below say the same.
-          //
-          // Classic is what the app always drew (flat colours and words) and is not described here at all: it is the
-          // code that was there. A skin only replaces how a button's face is drawn, never what a button does.
-          #pragma once
-
-          #include <algorithm>
-          #include <cstddef>
-          #include <string>
-          #include <string_view>
-
-          #include "touch_model.h"
-
-          namespace gtaiv::touch::skin {
-
-          enum Skin { kClassic = 0, kAsphalt = 1, kConcrete = 2, kSkinCount };
-          constexpr const char* kSkinNames[kSkinCount] = {"Classic", "Asphalt", "Concrete"};
-
-          // A stored choice that is not one of the three (a newer or damaged setting) is Classic.
-          inline int ValidSkin(long v) { return v >= 0 && v < kSkinCount ? int(v) : int(kClassic); }
-
-          // 0xRRGGBB, as in skins.json.
-          struct Palette {
-            unsigned plate, pressed, latched, glyph, glyphLatched, stickPlate, ring;
-          };
-          constexpr Palette kAsphaltPalette = {0x1C1E21, 0x3B3F44, 0xD9B93E, 0xEDEBE4, 0x151515, 0x121416, 0x8D9093};
-          constexpr Palette kConcretePalette = {0xB7BAB7, 0xD6D8D4, 0xD9B93E, 0x17191B, 0x151515, 0x8E9291, 0x2A2D30};
-
-          // (Classic has no palette: it asks for none. An unknown skin is read as Asphalt rather than crash.)
-          inline const Palette& PaletteOf(int skin) { return skin == kConcrete ? kConcretePalette : kAsphaltPalette; }
-
-          // What colours a button besides the palette's: the main flag, an Xbox 360 face button, an analog stick.
-          enum Role { kRoleNone, kRoleMain, kRoleFaceA, kRoleFaceB, kRoleFaceX, kRoleFaceY, kRoleStick };
-
-          struct RoleColors {
-            unsigned plate, pressed, glyph;
-          };
-          constexpr RoleColors kMainColors = {0xC97A2B, 0xE09544, 0x141414};
-          constexpr RoleColors kFaceAColors = {0x5F8F52, 0x7BAA6D, 0xF1F1EA};
-          constexpr RoleColors kFaceBColors = {0xA8453C, 0xC2605A, 0xF1F1EA};
-          constexpr RoleColors kFaceXColors = {0x4F7898, 0x6A93B3, 0xF1F1EA};
-          constexpr RoleColors kFaceYColors = {0xCFAF3A, 0xE3C655, 0x141414};
-
-          inline const RoleColors& ColorsOfRole(Role r) {
-            switch (r) {
-              case kRoleFaceA: return kFaceAColors;
-              case kRoleFaceB: return kFaceBColors;
-              case kRoleFaceX: return kFaceXColors;
-              case kRoleFaceY: return kFaceYColors;
-              default: return kMainColors;
-            }
-          }
-
-          // An analog stick first; then the main flag (either layout); then, in the Xbox 360 layout, the face
-          // buttons by their label (A B X Y: skins.json's xbox360Roles). Everything else wears the palette.
-          inline Role RoleOf(const Button& b, bool pad) {
-            if (AnalogOf(b.bind)) return kRoleStick;
-            if (b.main) return kRoleMain;
-            if (pad) {
-              if (b.label == "A") return kRoleFaceA;
-              if (b.label == "B") return kRoleFaceB;
-              if (b.label == "X") return kRoleFaceX;
-              if (b.label == "Y") return kRoleFaceY;
-            }
-            return kRoleNone;
-          }
-
-          enum State { kNormal, kPressed, kLatched };
-
-          // A latched button shows as latched whether or not a finger is on it; else a finger on it is pressed.
-          inline State StateOf(bool latched, bool lit) { return latched ? kLatched : lit ? kPressed : kNormal; }
-
-          struct Look {
-            unsigned plate;  // the plate's colour (the opacity is the player's setting: it is applied by the caller)
-            unsigned glyph;  // the icon's, and the words' when there is no icon (always fully opaque)
-          };
-
-          inline Look LookOf(int skin, Role role, State state) {
-            const Palette& p = PaletteOf(skin);
-            if (role == kRoleStick) return {p.stickPlate, p.ring};
-            if (state == kLatched) return {p.latched, p.glyphLatched};  // (the same for every button: that is how a latch is told)
-            if (role != kRoleNone) {
-              const RoleColors& c = ColorsOfRole(role);
-              return {state == kPressed ? c.pressed : c.plate, c.glyph};
-            }
-            return {state == kPressed ? p.pressed : p.plate, p.glyph};
-          }
-
-          // ---- Icons ----------------------------------------------------------------
-
-          struct LabelIcon {
-            const char* label;
-            const char* icon;
-          };
-
-          // skins.json keyboardMouseLabels: the labels of the keyboard + mouse layout.
-          constexpr LabelIcon kKeyboardMouseIcons[] = {
-              {"Fire", "fire"},     {"Aim", "aim"},         {"Run", "run"},       {"Jump", "jump"},      {"Enter", "enter"},
-              {"Cover", "cover"},   {"Reload", "reload"},   {"Crouch", "crouch"}, {"Weapon", "weapon"},  {"Phone", "phone"},
-              {"Menu", "menu"},     {"Map", "map"},         {"Gas", "gas"},       {"Brake", "brake"},    {"Hand brake", "handbrake"},
-              {"Exit", "exit"},     {"Horn", "horn"},       {"Radio", "radio"},   {"Look back", "lookback"}, {"Camera", "camera"},
-              {"Accept", "accept"}, {"Back", "back"},       {"Prev", "prev"},     {"Next", "next"},
-          };
-
-          // skins.json xbox360Labels: the labels of the Xbox 360 layout (the d-pad's are triangles).
-          constexpr LabelIcon kXbox360Icons[] = {
-              {"LT", "pad_lt"}, {"LB", "pad_lb"},  {"RT", "pad_rt"},       {"RB", "pad_rb"},          {"Back", "view"},
-              {"Start", "start"}, {"L", "stick"},  {"R", "stick"},         {"Y", "pad_y"},            {"A", "pad_a"},
-              {"X", "pad_x"},   {"B", "pad_b"},    {"\xE2\x96\xB2", "dpad_up"}, {"\xE2\x96\xBC", "dpad_down"},
-              {"\xE2\x97\x80", "dpad_left"}, {"\xE2\x96\xB6", "dpad_right"},
-          };
-
-          template <size_t N>
-          inline const char* Find(const LabelIcon (&table)[N], std::string_view label) {
-            for (const LabelIcon& e : table)
-              if (label == e.label) return e.icon;
-            return nullptr;
-          }
-
-          // The icon (a name in the Skins folder) for a button, or nullptr: a button with no icon keeps its words.
-          // The table is the layout's own: Back is an arrow in keyboard + mouse and the view button on the pad.
-          // A stick is a stick whatever it is called.
-          inline const char* IconOf(const Button& b, bool pad) {
-            if (AnalogOf(b.bind)) return "stick";
-            return pad ? Find(kXbox360Icons, b.label) : Find(kKeyboardMouseIcons, b.label);
-          }
-
-          // ---- Shapes and files -------------------------------------------------------
-
-          // The plate of a button shape (a white template, tinted in code).
-          constexpr const char* kPlateNames[kShapeCount] = {"circle_base", "square_base", "wide_base", "tall_base"};
-          inline const char* PlateOf(int shape) { return kPlateNames[shape >= 0 && shape < kShapeCount ? shape : kCircle]; }
-
-          constexpr double kCapInset = 14.7;    // points, on each side of a rectangular plate (its corners are 44/192 of 64 pt)
-          constexpr double kIconRatio = 0.75;   // the icon's side in the shorter side of the plate (48 pt in 64 pt)
-          constexpr double kStickDotRatio = 22.0 / 96.0;  // the stick icon's centre dot, in the icon's side
-
-          // A rectangular plate needs room for its two corners; a smaller button is drawn the Classic way.
-          inline bool CanSkin(double w, double h) { return std::min(w, h) >= 2 * kCapInset + 2; }
-
-          inline double CornerRadius(int shape, double w, double h) {
-            return shape == kCircle ? std::min(w, h) / 2 : std::min(kCapInset, std::min(w, h) / 2);
-          }
-          inline double IconSide(double w, double h) { return kIconRatio * std::min(w, h); }
-          inline double StickDotSide(double w, double h) { return kStickDotRatio * IconSide(w, h); }
-
-          // The pack's PNGs are @2x and @3x.
-          inline int PickScale(double screen_scale) { return screen_scale >= 2.5 ? 3 : 2; }
-          inline std::string FileName(const char* name, int scale) { return std::string(name) + "@" + std::to_string(scale) + "x.png"; }
-
-          }  // namespace gtaiv::touch::skin
-          IB_FILE_END
           cat > "$RUNNER_TEMP/patch_launcher.py" <<'IB_PY_END'
           import sys
           p=sys.argv[1]
@@ -3179,351 +3044,6 @@ jobs:
           python3 -I "$RUNNER_TEMP/patch_launcher_resolution.py" src/launcher_ios.mm
           git status --short
           echo "input bridge: installed"
-
-      - name: Button skins (render the artwork to PNG)
-        if: ${{ inputs.input_bridge }}
-        working-directory: lpm
-        run: |
-          # The Liberty Skins pack (v1.1, flat): 4 plates and 39 icons as SVG, and its skins.json, embedded here so no
-          # binary file is needed in the repo. Rendered at @2x and @3x into out/skins; the Package step copies them
-          # into the app (Skins/). touch_ios.mm loads them once; a missing file only means that button is drawn Classic.
-          mkdir -p "$RUNNER_TEMP/skins_svg"
-          cat > "$RUNNER_TEMP/skins_svg/skins.json" <<'IB_SKIN_END'
-          {
-            "name": "Liberty Skins",
-            "version": "1.1 flat",
-            "notes": "Flat style. Plates are white templates: tint plates/<shape>_base with the palette colour at the user opacity, then draw the icon tinted with the glyph colour. No borders, bevels or shadows. Rect plates have 44/192 rounded corners: stretch with capInsets of 14.7pt on every side, circles scale uniformly.",
-            "logicalSize": {
-              "circle": [
-                64,
-                64
-              ],
-              "square": [
-                64,
-                64
-              ],
-              "wide": [
-                128,
-                64
-              ],
-              "tall": [
-                64,
-                128
-              ],
-              "icon": [
-                48,
-                48
-              ]
-            },
-            "capInsetsPt": {
-              "square": 14.7,
-              "wide": 14.7,
-              "tall": 14.7
-            },
-            "states": {
-              "normal": "palette.plate",
-              "pressed": "palette.pressed",
-              "latched": "palette.latched + palette.glyphLatched",
-              "selectedInEditor": "yellow border #D9B93E (unchanged from the app)"
-            },
-            "palettes": {
-              "asphalt": {
-                "plate": "#1C1E21",
-                "pressed": "#3B3F44",
-                "latched": "#D9B93E",
-                "glyph": "#EDEBE4",
-                "glyphLatched": "#151515",
-                "stickPlate": "#121416",
-                "ring": "#8D9093",
-                "backdropHint": "dark"
-              },
-              "concrete": {
-                "plate": "#B7BAB7",
-                "pressed": "#D6D8D4",
-                "latched": "#D9B93E",
-                "glyph": "#17191B",
-                "glyphLatched": "#151515",
-                "stickPlate": "#8E9291",
-                "ring": "#2A2D30",
-                "backdropHint": "any"
-              }
-            },
-            "roles": {
-              "main": {
-                "plate": "#C97A2B",
-                "pressed": "#E09544",
-                "glyph": "#141414"
-              },
-              "faceA": {
-                "plate": "#5F8F52",
-                "pressed": "#7BAA6D",
-                "glyph": "#F1F1EA"
-              },
-              "faceB": {
-                "plate": "#A8453C",
-                "pressed": "#C2605A",
-                "glyph": "#F1F1EA"
-              },
-              "faceX": {
-                "plate": "#4F7898",
-                "pressed": "#6A93B3",
-                "glyph": "#F1F1EA"
-              },
-              "faceY": {
-                "plate": "#CFAF3A",
-                "pressed": "#E3C655",
-                "glyph": "#141414"
-              }
-            },
-            "keyboardMouseLabels": {
-              "Fire": "fire",
-              "Aim": "aim",
-              "Run": "run",
-              "Jump": "jump",
-              "Enter": "enter",
-              "Cover": "cover",
-              "Reload": "reload",
-              "Crouch": "crouch",
-              "Weapon": "weapon",
-              "Phone": "phone",
-              "Menu": "menu",
-              "Map": "map",
-              "Gas": "gas",
-              "Brake": "brake",
-              "Hand brake": "handbrake",
-              "Exit": "exit",
-              "Horn": "horn",
-              "Radio": "radio",
-              "Look back": "lookback",
-              "Camera": "camera",
-              "Accept": "accept",
-              "Back": "back",
-              "Prev": "prev",
-              "Next": "next"
-            },
-            "xbox360Labels": {
-              "LT": "pad_lt",
-              "LB": "pad_lb",
-              "RT": "pad_rt",
-              "RB": "pad_rb",
-              "Back": "view",
-              "Start": "start",
-              "L": "stick",
-              "R": "stick",
-              "Y": "pad_y",
-              "A": "pad_a",
-              "X": "pad_x",
-              "B": "pad_b",
-              "▲": "dpad_up",
-              "▼": "dpad_down",
-              "◀": "dpad_left",
-              "▶": "dpad_right"
-            },
-            "xbox360Roles": {
-              "Y": "faceY",
-              "A": "faceA",
-              "X": "faceX",
-              "B": "faceB"
-            },
-            "mainFlagRole": "main (any button with the main flag set)",
-            "sticks": {
-              "plate": "palette.stickPlate",
-              "icon": "stick",
-              "iconTint": "palette.ring"
-            }
-          }
-          IB_SKIN_END
-          cat > "$RUNNER_TEMP/skins_svg/accept.svg" <<'IB_SVG_END'
-          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 96 96" width="96" height="96"><path d="M18.00 50.00 L40.00 72.00 L80.00 26.00" fill="none" stroke="#fff" stroke-width="8" stroke-linecap="square" stroke-linejoin="miter"/></svg>
-          IB_SVG_END
-          cat > "$RUNNER_TEMP/skins_svg/aim.svg" <<'IB_SVG_END'
-          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 96 96" width="96" height="96"><circle cx="48" cy="48" r="28" fill="none" stroke="#fff" stroke-width="6" stroke-linecap="square" stroke-linejoin="miter"/><path d="M48 8 L48 32" fill="none" stroke="#fff" stroke-width="6" stroke-linecap="square"/><path d="M48 64 L48 88" fill="none" stroke="#fff" stroke-width="6" stroke-linecap="square"/><path d="M8 48 L32 48" fill="none" stroke="#fff" stroke-width="6" stroke-linecap="square"/><path d="M64 48 L88 48" fill="none" stroke="#fff" stroke-width="6" stroke-linecap="square"/><rect x="45" y="45" width="6" height="6" fill="#fff"/></svg>
-          IB_SVG_END
-          cat > "$RUNNER_TEMP/skins_svg/back.svg" <<'IB_SVG_END'
-          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 96 96" width="96" height="96"><path d="M82 48 L20 48" fill="none" stroke="#fff" stroke-width="7" stroke-linecap="square"/><path d="M42.00 26.00 L20.00 48.00 L42.00 70.00" fill="none" stroke="#fff" stroke-width="7" stroke-linecap="square" stroke-linejoin="miter"/></svg>
-          IB_SVG_END
-          cat > "$RUNNER_TEMP/skins_svg/brake.svg" <<'IB_SVG_END'
-          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 96 96" width="96" height="96"><path d="M32.00 12.00 L64.00 12.00 L84.00 32.00 L84.00 64.00 L64.00 84.00 L32.00 84.00 L12.00 64.00 L12.00 32.00 Z" fill="none" stroke="#fff" stroke-width="6" stroke-linecap="square" stroke-linejoin="miter"/><path d="M32 48 L64 48" fill="none" stroke="#fff" stroke-width="7" stroke-linecap="square"/></svg>
-          IB_SVG_END
-          cat > "$RUNNER_TEMP/skins_svg/camera.svg" <<'IB_SVG_END'
-          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 96 96" width="96" height="96"><rect x="12" y="30" width="72" height="46" fill="none" stroke="#fff" stroke-width="6" stroke-linecap="square" stroke-linejoin="miter"/><path d="M34.00 30.00 L40.00 18.00 L56.00 18.00 L62.00 30.00" fill="none" stroke="#fff" stroke-width="6" stroke-linecap="square" stroke-linejoin="miter"/><circle cx="48" cy="53" r="12" fill="none" stroke="#fff" stroke-width="6" stroke-linecap="square" stroke-linejoin="miter"/></svg>
-          IB_SVG_END
-          cat > "$RUNNER_TEMP/skins_svg/circle_base.svg" <<'IB_SVG_END'
-          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 192 192" width="192" height="192"><circle cx="96.0" cy="96.0" r="96.0" fill="#fff" fill-opacity="1"/></svg>
-          IB_SVG_END
-          cat > "$RUNNER_TEMP/skins_svg/cover.svg" <<'IB_SVG_END'
-          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 96 96" width="96" height="96"><rect x="14" y="54" width="68" height="28" fill="none" stroke="#fff" stroke-width="6" stroke-linecap="square" stroke-linejoin="miter"/><path d="M48 54 L48 82" fill="none" stroke="#fff" stroke-width="4" stroke-linecap="square"/><path d="M14 68 L82 68" fill="none" stroke="#fff" stroke-width="4" stroke-linecap="square"/><circle cx="48" cy="31" r="12" fill="#fff"/></svg>
-          IB_SVG_END
-          cat > "$RUNNER_TEMP/skins_svg/crouch.svg" <<'IB_SVG_END'
-          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 96 96" width="96" height="96"><path d="M22.00 34.00 L48.00 60.00 L74.00 34.00" fill="none" stroke="#fff" stroke-width="6" stroke-linecap="square" stroke-linejoin="miter"/><path d="M26 78 L70 78" fill="none" stroke="#fff" stroke-width="6" stroke-linecap="square"/></svg>
-          IB_SVG_END
-          cat > "$RUNNER_TEMP/skins_svg/dpad_down.svg" <<'IB_SVG_END'
-          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 96 96" width="96" height="96"><path d="M48 78 L76 26 L20 26 Z" fill="#fff"/></svg>
-          IB_SVG_END
-          cat > "$RUNNER_TEMP/skins_svg/dpad_left.svg" <<'IB_SVG_END'
-          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 96 96" width="96" height="96"><path d="M18 48 L70 20 L70 76 Z" fill="#fff"/></svg>
-          IB_SVG_END
-          cat > "$RUNNER_TEMP/skins_svg/dpad_right.svg" <<'IB_SVG_END'
-          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 96 96" width="96" height="96"><path d="M78 48 L26 20 L26 76 Z" fill="#fff"/></svg>
-          IB_SVG_END
-          cat > "$RUNNER_TEMP/skins_svg/dpad_up.svg" <<'IB_SVG_END'
-          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 96 96" width="96" height="96"><path d="M48 18 L76 70 L20 70 Z" fill="#fff"/></svg>
-          IB_SVG_END
-          cat > "$RUNNER_TEMP/skins_svg/enter.svg" <<'IB_SVG_END'
-          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 96 96" width="96" height="96"><path d="M58.00 16.00 L80.00 16.00 L80.00 80.00 L58.00 80.00" fill="none" stroke="#fff" stroke-width="6" stroke-linecap="square" stroke-linejoin="miter"/><path d="M14 48 L60 48" fill="none" stroke="#fff" stroke-width="6" stroke-linecap="square"/><path d="M40.00 28.00 L60.00 48.00 L40.00 68.00" fill="none" stroke="#fff" stroke-width="6" stroke-linecap="square" stroke-linejoin="miter"/></svg>
-          IB_SVG_END
-          cat > "$RUNNER_TEMP/skins_svg/exit.svg" <<'IB_SVG_END'
-          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 96 96" width="96" height="96"><path d="M38.00 16.00 L16.00 16.00 L16.00 80.00 L38.00 80.00" fill="none" stroke="#fff" stroke-width="6" stroke-linecap="square" stroke-linejoin="miter"/><path d="M36 48 L82 48" fill="none" stroke="#fff" stroke-width="6" stroke-linecap="square"/><path d="M62.00 28.00 L82.00 48.00 L62.00 68.00" fill="none" stroke="#fff" stroke-width="6" stroke-linecap="square" stroke-linejoin="miter"/></svg>
-          IB_SVG_END
-          cat > "$RUNNER_TEMP/skins_svg/fire.svg" <<'IB_SVG_END'
-          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 96 96" width="96" height="96"><path d="M48.00 6.00 L53.87 29.93 L72.69 14.02 L63.37 36.83 L87.94 35.02 L67.00 48.00 L87.94 60.98 L63.37 59.17 L72.69 81.98 L53.87 66.07 L48.00 90.00 L42.13 66.07 L23.31 81.98 L32.63 59.17 L8.06 60.98 L29.00 48.00 L8.06 35.02 L32.63 36.83 L23.31 14.02 L42.13 29.93 Z" fill="#fff"/></svg>
-          IB_SVG_END
-          cat > "$RUNNER_TEMP/skins_svg/gas.svg" <<'IB_SVG_END'
-          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 96 96" width="96" height="96"><path d="M36.00 12.00 L60.00 12.00 L68.00 84.00 L28.00 84.00 Z" fill="none" stroke="#fff" stroke-width="6" stroke-linecap="square" stroke-linejoin="miter"/><path d="M34 38 L62 38" fill="none" stroke="#fff" stroke-width="4" stroke-linecap="square"/><path d="M32 56 L64 56" fill="none" stroke="#fff" stroke-width="4" stroke-linecap="square"/><path d="M30 72 L66 72" fill="none" stroke="#fff" stroke-width="4" stroke-linecap="square"/></svg>
-          IB_SVG_END
-          cat > "$RUNNER_TEMP/skins_svg/handbrake.svg" <<'IB_SVG_END'
-          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 96 96" width="96" height="96"><circle cx="48" cy="48" r="20" fill="none" stroke="#fff" stroke-width="6" stroke-linecap="square" stroke-linejoin="miter"/><path d="M20 26 A36 36 0 0 0 20 70" fill="none" stroke="#fff" stroke-width="6" stroke-linecap="square" stroke-linejoin="miter"/><path d="M76 26 A36 36 0 0 1 76 70" fill="none" stroke="#fff" stroke-width="6" stroke-linecap="square" stroke-linejoin="miter"/><path d="M48 38 L48 50" fill="none" stroke="#fff" stroke-width="6" stroke-linecap="square"/><rect x="45" y="57" width="6" height="6" fill="#fff"/></svg>
-          IB_SVG_END
-          cat > "$RUNNER_TEMP/skins_svg/horn.svg" <<'IB_SVG_END'
-          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 96 96" width="96" height="96"><path d="M12 38 H30 L60 16 V80 L30 58 H12 Z" fill="#fff"/><path d="M70 36 A16 16 0 0 1 70 60" fill="none" stroke="#fff" stroke-width="5" stroke-linecap="square" stroke-linejoin="miter"/><path d="M80 24 A30 30 0 0 1 80 72" fill="none" stroke="#fff" stroke-width="5" stroke-linecap="square" stroke-linejoin="miter"/></svg>
-          IB_SVG_END
-          cat > "$RUNNER_TEMP/skins_svg/jump.svg" <<'IB_SVG_END'
-          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 96 96" width="96" height="96"><path d="M22.00 46.00 L48.00 20.00 L74.00 46.00" fill="none" stroke="#fff" stroke-width="6" stroke-linecap="square" stroke-linejoin="miter"/><path d="M22.00 72.00 L48.00 46.00 L74.00 72.00" fill="none" stroke="#fff" stroke-width="6" stroke-linecap="square" stroke-linejoin="miter"/></svg>
-          IB_SVG_END
-          cat > "$RUNNER_TEMP/skins_svg/lookback.svg" <<'IB_SVG_END'
-          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 96 96" width="96" height="96"><path d="M68.00 82.00 L68.00 42.00 L52.00 26.00 L30.00 26.00" fill="none" stroke="#fff" stroke-width="6" stroke-linecap="square" stroke-linejoin="miter"/><path d="M30 10 L30 42 L10 26 Z" fill="#fff"/></svg>
-          IB_SVG_END
-          cat > "$RUNNER_TEMP/skins_svg/map.svg" <<'IB_SVG_END'
-          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 96 96" width="96" height="96"><path d="M12.00 24.00 L34.00 16.00 L62.00 24.00 L84.00 16.00 L84.00 72.00 L62.00 80.00 L34.00 72.00 L12.00 80.00 Z" fill="none" stroke="#fff" stroke-width="5" stroke-linecap="square" stroke-linejoin="miter"/><path d="M34 16 L34 72" fill="none" stroke="#fff" stroke-width="4" stroke-linecap="square"/><path d="M62 24 L62 80" fill="none" stroke="#fff" stroke-width="4" stroke-linecap="square"/></svg>
-          IB_SVG_END
-          cat > "$RUNNER_TEMP/skins_svg/menu.svg" <<'IB_SVG_END'
-          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 96 96" width="96" height="96"><path d="M20 28 L76 28" fill="none" stroke="#fff" stroke-width="7" stroke-linecap="square"/><path d="M20 48 L76 48" fill="none" stroke="#fff" stroke-width="7" stroke-linecap="square"/><path d="M20 68 L76 68" fill="none" stroke="#fff" stroke-width="7" stroke-linecap="square"/></svg>
-          IB_SVG_END
-          cat > "$RUNNER_TEMP/skins_svg/next.svg" <<'IB_SVG_END'
-          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 96 96" width="96" height="96"><path d="M36.00 18.00 L66.00 48.00 L36.00 78.00" fill="none" stroke="#fff" stroke-width="8" stroke-linecap="square" stroke-linejoin="miter"/></svg>
-          IB_SVG_END
-          cat > "$RUNNER_TEMP/skins_svg/pad_a.svg" <<'IB_SVG_END'
-          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 96 96" width="96" height="96"><path d="M33.00 73.00 L48.00 23.00 L63.00 73.00" fill="none" stroke="#fff" stroke-width="7" stroke-linecap="square" stroke-linejoin="miter"/><path d="M39.00 56.00 L57.00 56.00" fill="none" stroke="#fff" stroke-width="7" stroke-linecap="square" stroke-linejoin="miter"/></svg>
-          IB_SVG_END
-          cat > "$RUNNER_TEMP/skins_svg/pad_b.svg" <<'IB_SVG_END'
-          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 96 96" width="96" height="96"><path d="M33.00 23.00 L33.00 73.00 L53.00 73.00 L63.00 66.00 L63.00 55.00 L53.00 49.00 L33.00 49.00" fill="none" stroke="#fff" stroke-width="7" stroke-linecap="square" stroke-linejoin="miter"/><path d="M33.00 23.00 L53.00 23.00 L63.00 30.00 L63.00 42.00 L53.00 49.00" fill="none" stroke="#fff" stroke-width="7" stroke-linecap="square" stroke-linejoin="miter"/></svg>
-          IB_SVG_END
-          cat > "$RUNNER_TEMP/skins_svg/pad_lb.svg" <<'IB_SVG_END'
-          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 96 96" width="96" height="96"><path d="M22.40 30.00 L22.40 66.00 L42.20 66.00" fill="none" stroke="#fff" stroke-width="6" stroke-linecap="square" stroke-linejoin="miter"/><path d="M52.00 30.00 L52.00 66.00 L66.40 66.00 L73.60 60.96 L73.60 53.04 L66.40 48.72 L52.00 48.72" fill="none" stroke="#fff" stroke-width="6" stroke-linecap="square" stroke-linejoin="miter"/><path d="M52.00 30.00 L66.40 30.00 L73.60 35.04 L73.60 43.68 L66.40 48.72" fill="none" stroke="#fff" stroke-width="6" stroke-linecap="square" stroke-linejoin="miter"/></svg>
-          IB_SVG_END
-          cat > "$RUNNER_TEMP/skins_svg/pad_lt.svg" <<'IB_SVG_END'
-          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 96 96" width="96" height="96"><path d="M22.40 30.00 L22.40 66.00 L42.20 66.00" fill="none" stroke="#fff" stroke-width="6" stroke-linecap="square" stroke-linejoin="miter"/><path d="M52.00 30.00 L73.60 30.00" fill="none" stroke="#fff" stroke-width="6" stroke-linecap="square" stroke-linejoin="miter"/><path d="M62.80 30.00 L62.80 66.00" fill="none" stroke="#fff" stroke-width="6" stroke-linecap="square" stroke-linejoin="miter"/></svg>
-          IB_SVG_END
-          cat > "$RUNNER_TEMP/skins_svg/pad_rb.svg" <<'IB_SVG_END'
-          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 96 96" width="96" height="96"><path d="M22.40 66.00 L22.40 30.00 L36.80 30.00 L44.00 35.04 L44.00 44.40 L36.80 49.44 L22.40 49.44" fill="none" stroke="#fff" stroke-width="6" stroke-linecap="square" stroke-linejoin="miter"/><path d="M33.20 49.44 L44.00 66.00" fill="none" stroke="#fff" stroke-width="6" stroke-linecap="square" stroke-linejoin="miter"/><path d="M52.00 30.00 L52.00 66.00 L66.40 66.00 L73.60 60.96 L73.60 53.04 L66.40 48.72 L52.00 48.72" fill="none" stroke="#fff" stroke-width="6" stroke-linecap="square" stroke-linejoin="miter"/><path d="M52.00 30.00 L66.40 30.00 L73.60 35.04 L73.60 43.68 L66.40 48.72" fill="none" stroke="#fff" stroke-width="6" stroke-linecap="square" stroke-linejoin="miter"/></svg>
-          IB_SVG_END
-          cat > "$RUNNER_TEMP/skins_svg/pad_rt.svg" <<'IB_SVG_END'
-          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 96 96" width="96" height="96"><path d="M22.40 66.00 L22.40 30.00 L36.80 30.00 L44.00 35.04 L44.00 44.40 L36.80 49.44 L22.40 49.44" fill="none" stroke="#fff" stroke-width="6" stroke-linecap="square" stroke-linejoin="miter"/><path d="M33.20 49.44 L44.00 66.00" fill="none" stroke="#fff" stroke-width="6" stroke-linecap="square" stroke-linejoin="miter"/><path d="M52.00 30.00 L73.60 30.00" fill="none" stroke="#fff" stroke-width="6" stroke-linecap="square" stroke-linejoin="miter"/><path d="M62.80 30.00 L62.80 66.00" fill="none" stroke="#fff" stroke-width="6" stroke-linecap="square" stroke-linejoin="miter"/></svg>
-          IB_SVG_END
-          cat > "$RUNNER_TEMP/skins_svg/pad_x.svg" <<'IB_SVG_END'
-          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 96 96" width="96" height="96"><path d="M33.00 23.00 L63.00 73.00" fill="none" stroke="#fff" stroke-width="7" stroke-linecap="square" stroke-linejoin="miter"/><path d="M63.00 23.00 L33.00 73.00" fill="none" stroke="#fff" stroke-width="7" stroke-linecap="square" stroke-linejoin="miter"/></svg>
-          IB_SVG_END
-          cat > "$RUNNER_TEMP/skins_svg/pad_y.svg" <<'IB_SVG_END'
-          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 96 96" width="96" height="96"><path d="M33.00 23.00 L48.00 48.00 L63.00 23.00" fill="none" stroke="#fff" stroke-width="7" stroke-linecap="square" stroke-linejoin="miter"/><path d="M48.00 48.00 L48.00 73.00" fill="none" stroke="#fff" stroke-width="7" stroke-linecap="square" stroke-linejoin="miter"/></svg>
-          IB_SVG_END
-          cat > "$RUNNER_TEMP/skins_svg/phone.svg" <<'IB_SVG_END'
-          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 96 96" width="96" height="96"><rect x="28" y="12" width="40" height="72" fill="none" stroke="#fff" stroke-width="6" stroke-linecap="square" stroke-linejoin="miter"/><rect x="36" y="22" width="24" height="22" fill="#fff"/><rect x="36" y="54" width="6" height="6" fill="#fff"/><rect x="36" y="64" width="6" height="6" fill="#fff"/><rect x="45" y="54" width="6" height="6" fill="#fff"/><rect x="45" y="64" width="6" height="6" fill="#fff"/><rect x="54" y="54" width="6" height="6" fill="#fff"/><rect x="54" y="64" width="6" height="6" fill="#fff"/></svg>
-          IB_SVG_END
-          cat > "$RUNNER_TEMP/skins_svg/prev.svg" <<'IB_SVG_END'
-          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 96 96" width="96" height="96"><path d="M60.00 18.00 L30.00 48.00 L60.00 78.00" fill="none" stroke="#fff" stroke-width="8" stroke-linecap="square" stroke-linejoin="miter"/></svg>
-          IB_SVG_END
-          cat > "$RUNNER_TEMP/skins_svg/radio.svg" <<'IB_SVG_END'
-          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 96 96" width="96" height="96"><rect x="12" y="34" width="72" height="46" fill="none" stroke="#fff" stroke-width="6" stroke-linecap="square" stroke-linejoin="miter"/><path d="M26 34 L64 12" fill="none" stroke="#fff" stroke-width="5" stroke-linecap="square"/><circle cx="34" cy="57" r="11" fill="none" stroke="#fff" stroke-width="5" stroke-linecap="square" stroke-linejoin="miter"/><path d="M56 50 L74 50" fill="none" stroke="#fff" stroke-width="5" stroke-linecap="square"/><path d="M56 64 L74 64" fill="none" stroke="#fff" stroke-width="5" stroke-linecap="square"/></svg>
-          IB_SVG_END
-          cat > "$RUNNER_TEMP/skins_svg/reload.svg" <<'IB_SVG_END'
-          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 96 96" width="96" height="96"><path d="M66.00 26.55 A28 28 0 1 1 25.94 30.76" fill="none" stroke="#fff" stroke-width="6" stroke-linecap="square" stroke-linejoin="miter"/><path d="M35.17062102889667 18.94131738678073 L16.47956985573113 23.37354098697366 L35.39182794229245 38.14941639478946 Z" fill="#fff"/></svg>
-          IB_SVG_END
-          cat > "$RUNNER_TEMP/skins_svg/run.svg" <<'IB_SVG_END'
-          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 96 96" width="96" height="96"><path d="M28.00 22.00 L54.00 48.00 L28.00 74.00" fill="none" stroke="#fff" stroke-width="6" stroke-linecap="square" stroke-linejoin="miter"/><path d="M50.00 22.00 L76.00 48.00 L50.00 74.00" fill="none" stroke="#fff" stroke-width="6" stroke-linecap="square" stroke-linejoin="miter"/></svg>
-          IB_SVG_END
-          cat > "$RUNNER_TEMP/skins_svg/square_base.svg" <<'IB_SVG_END'
-          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 192 192" width="192" height="192"><rect width="192" height="192" rx="44" fill="#fff" fill-opacity="1"/></svg>
-          IB_SVG_END
-          cat > "$RUNNER_TEMP/skins_svg/start.svg" <<'IB_SVG_END'
-          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 96 96" width="96" height="96"><path d="M30.00 18.00 L74.00 48.00 L30.00 78.00 Z" fill="#fff" stroke="#fff" stroke-width="6" stroke-linecap="square" stroke-linejoin="miter"/></svg>
-          IB_SVG_END
-          cat > "$RUNNER_TEMP/skins_svg/stick.svg" <<'IB_SVG_END'
-          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 96 96" width="96" height="96"><circle cx="48" cy="48" r="30" fill="none" stroke="#fff" stroke-width="5" stroke-linecap="square" stroke-linejoin="miter"/><circle cx="48" cy="48" r="11" fill="#fff"/><path d="M48 4 L56 15 L40 15 Z" fill="#fff"/><path d="M48 92 L56 81 L40 81 Z" fill="#fff"/><path d="M4 48 L15 40 L15 56 Z" fill="#fff"/><path d="M92 48 L81 40 L81 56 Z" fill="#fff"/></svg>
-          IB_SVG_END
-          cat > "$RUNNER_TEMP/skins_svg/tall_base.svg" <<'IB_SVG_END'
-          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 192 384" width="192" height="384"><rect width="192" height="384" rx="44" fill="#fff" fill-opacity="1"/></svg>
-          IB_SVG_END
-          cat > "$RUNNER_TEMP/skins_svg/view.svg" <<'IB_SVG_END'
-          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 96 96" width="96" height="96"><rect x="14" y="24" width="42" height="42" fill="none" stroke="#fff" stroke-width="6" stroke-linecap="square" stroke-linejoin="miter"/><rect x="40" y="38" width="42" height="42" fill="none" stroke="#fff" stroke-width="6" stroke-linecap="square" stroke-linejoin="miter"/></svg>
-          IB_SVG_END
-          cat > "$RUNNER_TEMP/skins_svg/weapon.svg" <<'IB_SVG_END'
-          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 96 96" width="96" height="96"><path d="M8 26 H86 V46 H62 L58 54 H46 L40 80 H23 L31 46 H8 Z" fill="#fff"/></svg>
-          IB_SVG_END
-          cat > "$RUNNER_TEMP/skins_svg/wide_base.svg" <<'IB_SVG_END'
-          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 384 192" width="384" height="192"><rect width="384" height="192" rx="44" fill="#fff" fill-opacity="1"/></svg>
-          IB_SVG_END
-          cat > "$RUNNER_TEMP/render_skins.py" <<'IB_PY3_END'
-          # Renders the button skins' SVG (the Liberty Skins pack) to the PNGs the touch controls load: each file at
-          # @2x and @3x, at the pack's logical size (icons 48 pt, plates 64 pt, wide 128 x 64, tall 64 x 128).
-          #   python render_skins.py <svg dir> <out dir>
-          # cairosvg draws them exactly as the pack's own PNGs; if cairo cannot be loaded on the runner, resvg is used
-          # (the same shapes; only the anti-aliasing of the corners differs by a pixel). Stops, loudly, on anything missing.
-          import glob
-          import os
-          import struct
-          import sys
-
-          svg_dir, out_dir = sys.argv[1], sys.argv[2]
-          LOGICAL = {"circle_base": (64, 64), "square_base": (64, 64), "wide_base": (128, 64), "tall_base": (64, 128)}
-          ICON = (48, 48)
-
-          renderer = None
-          try:
-              import cairosvg
-
-              def draw(path, out, w, h):
-                  cairosvg.svg2png(url=path, write_to=out, output_width=w, output_height=h)
-
-              renderer = "cairosvg"
-          except Exception as e:  # (no cairo library, no module)
-              print("cairosvg unavailable (%s: %s); trying resvg" % (type(e).__name__, e))
-              import resvg_py
-
-              def draw(path, out, w, h):
-                  with open(out, "wb") as f:
-                      f.write(bytes(resvg_py.svg_to_bytes(svg_path=path, width=w, height=h)))
-
-              renderer = "resvg"
-
-          os.makedirs(out_dir, exist_ok=True)
-          svgs = sorted(glob.glob(os.path.join(svg_dir, "*.svg")))
-          assert len(svgs) == 43, "expected 39 icons and 4 plates, found %d SVG files" % len(svgs)
-          made = 0
-          for path in svgs:
-              name = os.path.basename(path)[:-4]
-              w, h = LOGICAL.get(name, ICON)
-              for scale in (2, 3):
-                  out = os.path.join(out_dir, "%s@%dx.png" % (name, scale))
-                  draw(path, out, w * scale, h * scale)
-                  with open(out, "rb") as f:
-                      head = f.read(24)
-                  assert head[:8] == b"\x89PNG\r\n\x1a\n", out + ": not a PNG"
-                  size = struct.unpack(">II", head[16:24])
-                  assert size == (w * scale, h * scale), "%s: %s, wanted %s" % (out, size, (w * scale, h * scale))
-                  assert os.path.getsize(out) > 100, out + ": too small"
-                  made += 1
-          assert made == 86, made
-          print("rendered %d PNGs with %s into %s" % (made, renderer, out_dir))
-          IB_PY3_END
-          # cairosvg draws them exactly as the pack's own PNGs (it needs the cairo library); resvg is the fallback.
-          brew install cairo >/dev/null 2>&1 || echo "cairo: not installed (resvg will be used)"
-          python3 -m venv "$RUNNER_TEMP/skinvenv"
-          "$RUNNER_TEMP/skinvenv/bin/pip" -q install cairosvg==2.9.1 || echo "cairosvg: not installed"
-          "$RUNNER_TEMP/skinvenv/bin/pip" -q install resvg-py==0.5.0 || echo "resvg-py: not installed"
-          DYLD_FALLBACK_LIBRARY_PATH="$(brew --prefix)/lib" \
-            "$RUNNER_TEMP/skinvenv/bin/python" -I "$RUNNER_TEMP/render_skins.py" "$RUNNER_TEMP/skins_svg" out/skins
-          ls out/skins | wc -l
-          du -sh out/skins
 
       - name: Unit tests (touch controls model and custom resolution, no device)
         if: ${{ inputs.input_bridge }}
@@ -4077,6 +3597,274 @@ jobs:
             }
           }
 
+          // ---- Keyboard + mouse in the menus: a tap clicks where the finger was ----
+
+          static int A, B;  // two fingers' identities
+          static const void* F1 = &A;
+          static const void* F2 = &B;
+
+          static bool TapOnce(float dx, float dy, double dt, bool eligible = true) {
+            TapClassifier c;
+            c.Down(F1, 100, 100, 0.0, eligible);  // (from 0: the boundary sums are exact)
+            c.Move(F1, 100 + dx, 100 + dy);
+            return c.Up(F1, 100 + dx, 100 + dy, dt);
+          }
+
+          static void TestTapClassifier() {
+            CHECK(TapOnce(0, 0, 0.05));    // a quick tap
+            CHECK(TapOnce(3, -4, 0.1));    // a few points off: still a tap
+            CHECK(!TapOnce(0, 0, 0.8));    // a slow press
+            CHECK(!TapOnce(30, 0, 0.1));   // a drag
+            CHECK(!TapOnce(0, -30, 0.1));
+            CHECK(!TapOnce(0, 0, 0.05, false));  // on a button / not in a menu: never
+            // exactly at the thresholds: a tap is strictly under both
+            CHECK(TapOnce(kTapSlop - 0.01f, 0, 0.1));
+            CHECK(!TapOnce(kTapSlop, 0, 0.1));
+            CHECK(!TapOnce(0, kTapSlop, 0.1));
+            CHECK(!TapOnce(7.1f, 7.1f, 0.1));  // the distance is the diagonal (10.04)
+            CHECK(TapOnce(0, 0, kTapMaxSeconds - 0.001));
+            CHECK(!TapOnce(0, 0, kTapMaxSeconds));
+            CHECK(!TapOnce(0, 0, kTapMaxSeconds + 0.001));
+            CHECK(TapOnce(0, 0, 0));       // an instant tap
+            {  // a time that runs backwards is never a tap
+              TapClassifier c;
+              c.Down(F1, 1, 1, 5.0, true);
+              CHECK(!c.Up(F1, 1, 1, 4.0));
+            }
+            {  // out and back within the slop of the start: a drag stays a drag
+              TapClassifier c;
+              c.Down(F1, 100, 100, 5.0, true);
+              c.Move(F1, 160, 100);
+              c.Move(F1, 100, 100);
+              CHECK(!c.Candidate());
+              CHECK(!c.Up(F1, 100, 100, 5.1));
+            }
+            {  // a lift far from where the last move was seen
+              TapClassifier c;
+              c.Down(F1, 100, 100, 5.0, true);
+              CHECK(!c.Up(F1, 140, 100, 5.1));
+            }
+            {  // a second finger cancels the first, and is not a tap itself
+              TapClassifier c;
+              c.Down(F1, 100, 100, 5.0, true);
+              c.Down(F2, 300, 100, 5.02, true);
+              CHECK(!c.Candidate());
+              CHECK(!c.Up(F2, 300, 100, 5.05));
+              CHECK(!c.Up(F1, 100, 100, 5.06));
+              CHECK(c.Fingers() == 0);
+              // and the next finger alone can tap again
+              c.Down(F1, 50, 50, 6.0, true);
+              CHECK(c.Up(F1, 50, 50, 6.05));
+            }
+            {  // a finger already on the screen (a button's): a new one is not a tap
+              TapClassifier c;
+              c.Down(F1, 100, 100, 5.0, false);
+              c.Down(F2, 300, 100, 5.1, true);
+              CHECK(!c.Candidate());
+              CHECK(!c.Up(F2, 300, 100, 5.12));
+              CHECK(!c.Up(F1, 100, 100, 5.2));
+            }
+            {  // the first finger lifts, a second is already down: the second never was one
+              TapClassifier c;
+              c.Down(F1, 100, 100, 5.0, true);
+              c.Down(F2, 300, 100, 5.01, true);
+              CHECK(!c.Up(F1, 100, 100, 5.02));
+              CHECK(!c.Up(F2, 300, 100, 5.03));
+            }
+            {  // Cancel (a lifecycle event) and Drop (no longer a menu)
+              TapClassifier c;
+              c.Down(F1, 100, 100, 5.0, true);
+              c.Cancel();
+              CHECK(!c.Candidate() && c.Fingers() == 0);
+              CHECK(!c.Up(F1, 100, 100, 5.01));
+              c.Down(F1, 100, 100, 6.0, true);
+              c.Drop();
+              CHECK(!c.Candidate() && c.Fingers() == 1);
+              CHECK(!c.Up(F1, 100, 100, 6.01));
+            }
+            {  // a finger that Move/Up name but never went down (after a Cancel): nothing happens
+              TapClassifier c;
+              c.Move(F2, 1, 1);
+              CHECK(!c.Up(F2, 1, 1, 1.0));
+              CHECK(c.Fingers() == 0);
+            }
+            {  // the wrong finger's move or lift does not touch the candidate
+              TapClassifier c;
+              c.Down(F1, 100, 100, 5.0, true);
+              c.Move(F2, 900, 900);
+              CHECK(c.Candidate());
+            }
+          }
+
+          // A tap never moves the stick: for every movement under the slop and every stick size, StickKeys sends nothing.
+          static void TestTapNeverMovesStick() {
+            CHECK(kTapSlop < 0.45f * 50);  // the slop against the least radius (the first threshold is 0.45 of it)
+            const float radii[] = {50, 65, 80, 125, 200};
+            int changes = 0;
+            for (float R : radii) {
+              for (int menu = 0; menu < 2; menu++) {
+                for (int a = 0; a < 360; a += 5) {
+                  for (float d = 0; d < kTapSlop; d += 0.5f) {
+                    StickKeys k;
+                    const float dx = d * std::cos(a * 3.14159265f / 180), dy = d * std::sin(a * 3.14159265f / 180);
+                    // the finger's path: out to d and back, as touchesMoved and the lift (moveStickX:0 y:0) do
+                    changes += int(k.Move(dx / R, dy / R, menu != 0).size());
+                    changes += int(k.Move(0, 0, menu != 0).size());
+                    CHECK(!k.Held());
+                  }
+                }
+              }
+            }
+            CHECK(changes == 0);
+            // the other way round: just past the stick's own threshold, the keys do fire (the test can fail)
+            StickKeys k;
+            CHECK(!k.Move(0.5f, 0, true).empty());
+          }
+
+          static void TestMapViewToWindow() {
+            WindowPoint p;
+            CHECK(MapViewToWindow(0, 0, 800, 400, 800, 400, &p) && p.x == 0 && p.y == 0);
+            CHECK(MapViewToWindow(400, 200, 800, 400, 800, 400, &p) && p.x == 400 && p.y == 200);
+            CHECK(MapViewToWindow(800, 400, 800, 400, 800, 400, &p) && p.x == 799 && p.y == 399);  // the far corner: the last pixel
+            CHECK(MapViewToWindow(799, 399, 800, 400, 800, 400, &p) && p.x == 799 && p.y == 399);
+            CHECK(MapViewToWindow(-50, 9999, 800, 400, 800, 400, &p) && p.x == 0 && p.y == 399);  // out of range: clamped
+            CHECK(MapViewToWindow(400, 200, 800, 400, 1600, 800, &p) && p.x == 800 && p.y == 400);  // a bigger window
+            CHECK(MapViewToWindow(400, 200, 800, 400, 400, 200, &p) && p.x == 200 && p.y == 100);   // a smaller one
+            CHECK(MapViewToWindow(800, 400, 800, 400, 1280, 720, &p) && p.x == 1279 && p.y == 719);
+            CHECK(MapViewToWindow(200, 100, 800, 400, 1280, 720, &p) && std::fabs(p.x - 320) < 1e-3 && std::fabs(p.y - 180) < 1e-3);
+            CHECK(MapViewToWindow(100, 50, 400, 800, 1000, 500, &p) && p.x == 250 && p.y == 31.25f);  // another shape: each axis by its own ratio
+            p = WindowPoint{7, 7};
+            CHECK(!MapViewToWindow(1, 1, 0, 400, 800, 400, &p) && p.x == 7);  // a size that is not there: nothing
+            CHECK(!MapViewToWindow(1, 1, 800, -1, 800, 400, &p));
+            CHECK(!MapViewToWindow(1, 1, 800, 400, 0, 400, &p));
+            CHECK(!MapViewToWindow(1, 1, 800, 400, 800, 0, &p));
+            CHECK(!MapViewToWindow(1, 1, 800, 400, 0.5f, 400, &p));
+            CHECK(MapViewToWindow(5, 5, 800, 400, 1, 1, &p) && p.x == 0 && p.y == 0);  // a 1 x 1 window
+          }
+
+          // The tap's click as touch_ios.mm runs it: Fire (the Bus) down, then the frames until the up is due.
+          static void TestClickSeq() {
+            const Bind left{kMouse, SDL_BUTTON_LEFT};
+            {
+              Wire w;
+              ClickSeq c;
+              CHECK(!c.Frame(1.0));  // nothing pending: nothing due
+              w.Fire(left, true);
+              c.Pressed(1.0);
+              CHECK(c.Pending());
+              CHECK(!c.Frame(1.0));  // the first frame: not yet
+            }
+            {  // not before 2 frames, even if the time is up
+              ClickSeq c;
+              c.Pressed(1.0);
+              CHECK(!c.Frame(9.0));
+              CHECK(c.Pending());
+              CHECK(c.Frame(9.0));  // the second frame
+              CHECK(!c.Pending());
+            }
+            {  // not before the time, however many frames
+              ClickSeq c;
+              c.Pressed(1.0);
+              for (int i = 0; i < 5; i++) CHECK(!c.Frame(1.0 + kClickHoldSeconds - 0.001));
+              CHECK(c.Pending());
+              CHECK(c.Frame(1.0 + kClickHoldSeconds));  // exactly the hold: due
+            }
+            {  // the whole thing at 60 fps: the up comes on the 5th frame (83 ms), once
+              Wire w;
+              ClickSeq c;
+              w.Fire(left, true);
+              c.Pressed(0.0);
+              int ups = 0, at = -1;
+              for (int f = 1; f <= 20; f++) {
+                if (c.Frame(f / 60.0)) {
+                  w.Fire(left, false);
+                  ups++;
+                  at = f;
+                }
+              }
+              CHECK(ups == 1 && at == 5);
+              CHECK(w.downs == 1 && w.ups == 1 && !w.bus.Held(left));
+            }
+            {  // a drain (releaseAll) between the down and the up: the late up is a no-op, nothing is sent twice
+              Wire w;
+              ClickSeq c;
+              w.Fire(left, true);
+              c.Pressed(0.0);
+              int drained = 0;
+              for (const Bind& b : w.bus.Drain()) {
+                (void)b;
+                drained++;
+              }
+              c.Clear();
+              CHECK(drained == 1 && !c.Pending());
+              CHECK(!c.Frame(10.0));  // after Clear the up is not even asked for
+              w.Fire(left, false);    // and if it were: the Bus says no
+              CHECK(w.ups == 0);
+              // the drain without Clear (the sequencer still pending): the late up is dropped by the Bus
+              Wire w2;
+              ClickSeq c2;
+              w2.Fire(left, true);
+              c2.Pressed(0.0);
+              w2.bus.Drain();
+              c2.Frame(0.01);
+              CHECK(c2.Frame(1.0));
+              w2.Fire(left, false);
+              CHECK(w2.downs == 1 && w2.ups == 0);
+            }
+            {  // another finger holds the same button: the tap's up does not let go of it
+              Wire w;
+              w.Fire(left, true);   // (a button of the layout)
+              w.Fire(left, true);   // (the tap)
+              w.Fire(left, false);  // the tap's up
+              CHECK(w.downs == 1 && w.ups == 0 && w.bus.Held(left));
+            }
+            {  // a second tap on the heels of the first: it lets go first, then presses again
+              Wire w;
+              ClickSeq c;
+              w.Fire(left, true);
+              c.Pressed(0.0);
+              if (c.Pending()) {  // (as clickAt does)
+                w.Fire(left, false);
+                c.Clear();
+              }
+              w.Fire(left, true);
+              c.Pressed(0.02);
+              CHECK(w.downs == 2 && w.ups == 1 && c.Pending());
+            }
+          }
+
+          // The three together, for a tap the way touch_ios.mm runs it.
+          static void TestTapFlow() {
+            const Bind left{kMouse, SDL_BUTTON_LEFT};
+            Wire w;
+            TapClassifier t;
+            ClickSeq c;
+            StickKeys k;
+            int stick = 0;
+            t.Down(F1, 200, 150, 1.00, true);
+            t.Move(F1, 203, 152);
+            stick += int(k.Move(3.f / 50, 2.f / 50, true).size());  // (touchesMoved on the left half)
+            const bool tap = t.Up(F1, 203, 152, 1.08);
+            stick += int(k.Move(0, 0, true).size());  // (the lift)
+            CHECK(tap && stick == 0);
+            WindowPoint p;
+            CHECK(MapViewToWindow(203, 152, 844, 390, 1688, 780, &p) && p.x == 406 && p.y == 304);
+            w.Fire(left, true);
+            c.Pressed(1.08);
+            int f = 0;
+            while (!c.Frame(1.08 + ++f / 60.0)) {
+            }
+            w.Fire(left, false);
+            CHECK(w.downs == 1 && w.ups == 1 && f >= kClickHoldFrames);
+            // a drag does nothing of the sort, and still moves the stick
+            TapClassifier t2;
+            StickKeys k2;
+            t2.Down(F1, 100, 150, 2.0, true);
+            t2.Move(F1, 160, 150);
+            CHECK(!k2.Move(60.f / 80, 0, true).empty());
+            CHECK(!t2.Up(F1, 160, 150, 2.1));
+          }
+
           int main() {
             TestBus();
             TestLatchWithOtherFinger();
@@ -4090,6 +3878,11 @@ jobs:
             TestPicker();
             TestRunJump();
             TestStickKeys();
+            TestTapClassifier();
+            TestTapNeverMovesStick();
+            TestMapViewToWindow();
+            TestClickSeq();
+            TestTapFlow();
             std::printf("%d checks, %d failed\n", g_run, g_fail);
             return g_fail ? 1 : 0;
           }
@@ -4335,335 +4128,6 @@ jobs:
           IB_TEST4_END
           clang++ -std=c++20 -Isrc "$RUNNER_TEMP/touch_tests/custom_resolution_test.cpp" -o "$RUNNER_TEMP/touch_tests/custom_resolution_run"
           "$RUNNER_TEMP/touch_tests/custom_resolution_run"
-          cat > "$RUNNER_TEMP/touch_tests/touch_skin_test.cpp" <<'IB_TEST5_END'
-          // Unit tests for the touch controls' button skins (src/touch_skin.h): plain C++, no UIKit, no device.
-          // They cover which colours and which icon a button gets, and that the tables in the code say what the
-          // pack's skins.json says. They do NOT cover the drawing (touch_ios.mm) or the rendered artwork: those are
-          // only checked on a device.
-          //
-          //   touch_skin_run                          the tests that need no files
-          //   touch_skin_run skins.json [svg_dir]     also: the tables against skins.json, and every icon the
-          //                                           tables name against the SVG files the pack renders
-          #include <cstdio>
-          #include <fstream>
-          #include <map>
-          #include <set>
-          #include <sstream>
-          #include <string>
-          #include <utility>
-          #include <vector>
-
-          #include "touch_skin.h"
-
-          using namespace gtaiv::touch;
-          namespace sk = gtaiv::touch::skin;
-
-          static int g_run = 0, g_fail = 0;
-          #define CHECK(c)                                                  \
-            do {                                                            \
-              g_run++;                                                      \
-              if (!(c)) {                                                   \
-                g_fail++;                                                   \
-                std::printf("FAIL  line %d: %s\n", __LINE__, #c);          \
-              }                                                             \
-            } while (0)
-
-          static Button Make(const char* label, int kind = kKey, int code = SDL_SCANCODE_E, bool main = false) {
-            Button b;
-            b.label = label;
-            b.bind = {kind, code};
-            b.main = main;
-            return b;
-          }
-
-          static void TestChoice() {
-            CHECK(sk::ValidSkin(0) == sk::kClassic && sk::ValidSkin(1) == sk::kAsphalt && sk::ValidSkin(2) == sk::kConcrete);
-            CHECK(sk::ValidSkin(-1) == sk::kClassic);
-            CHECK(sk::ValidSkin(3) == sk::kClassic);
-            CHECK(sk::ValidSkin(99) == sk::kClassic);
-            CHECK(sk::ValidSkin(-2147483648L) == sk::kClassic);
-            CHECK(std::string(sk::kSkinNames[sk::kClassic]) == "Classic" && std::string(sk::kSkinNames[sk::kAsphalt]) == "Asphalt" &&
-                  std::string(sk::kSkinNames[sk::kConcrete]) == "Concrete");
-            CHECK(sk::kSkinCount == 3);
-          }
-
-          static void TestRoles() {
-            // The main flag, on either layout.
-            CHECK(sk::RoleOf(Make("Fire", kMouse, SDL_BUTTON_LEFT, true), false) == sk::kRoleMain);
-            CHECK(sk::RoleOf(Make("Fire", kMouse, SDL_BUTTON_LEFT, true), true) == sk::kRoleMain);
-            CHECK(sk::RoleOf(Make("Jump"), false) == sk::kRoleNone);
-            // The Xbox 360 face buttons, by label and only in that layout.
-            CHECK(sk::RoleOf(Make("A", kPad, SDL_GAMEPAD_BUTTON_SOUTH), true) == sk::kRoleFaceA);
-            CHECK(sk::RoleOf(Make("B", kPad, SDL_GAMEPAD_BUTTON_EAST), true) == sk::kRoleFaceB);
-            CHECK(sk::RoleOf(Make("X", kPad, SDL_GAMEPAD_BUTTON_WEST), true) == sk::kRoleFaceX);
-            CHECK(sk::RoleOf(Make("Y", kPad, SDL_GAMEPAD_BUTTON_NORTH), true) == sk::kRoleFaceY);
-            CHECK(sk::RoleOf(Make("A"), false) == sk::kRoleNone);   // a keyboard button that is called A
-            CHECK(sk::RoleOf(Make("a", kPad, SDL_GAMEPAD_BUTTON_SOUTH), true) == sk::kRoleNone);  // exact label
-            CHECK(sk::RoleOf(Make("Jump", kPad, SDL_GAMEPAD_BUTTON_SOUTH), true) == sk::kRoleNone);  // renamed
-            CHECK(sk::RoleOf(Make("LB", kPad, SDL_GAMEPAD_BUTTON_LEFT_SHOULDER), true) == sk::kRoleNone);
-            // A stick before anything else, whatever its label or flag.
-            CHECK(sk::RoleOf(Make("L", kPad, kLeftStick), true) == sk::kRoleStick);
-            CHECK(sk::RoleOf(Make("Move", kPad, kRightStick, true), true) == sk::kRoleStick);
-            // The main flag before the face role.
-            CHECK(sk::RoleOf(Make("A", kPad, SDL_GAMEPAD_BUTTON_SOUTH, true), true) == sk::kRoleMain);
-          }
-
-          static void TestState() {
-            CHECK(sk::StateOf(false, false) == sk::kNormal);
-            CHECK(sk::StateOf(false, true) == sk::kPressed);
-            CHECK(sk::StateOf(true, true) == sk::kLatched);
-            CHECK(sk::StateOf(true, false) == sk::kLatched);
-          }
-
-          static void TestLook() {
-            const sk::Palette& as = sk::kAsphaltPalette;
-            const sk::Palette& co = sk::kConcretePalette;
-            // Palette buttons.
-            sk::Look l = sk::LookOf(sk::kAsphalt, sk::kRoleNone, sk::kNormal);
-            CHECK(l.plate == as.plate && l.glyph == as.glyph);
-            l = sk::LookOf(sk::kAsphalt, sk::kRoleNone, sk::kPressed);
-            CHECK(l.plate == as.pressed && l.glyph == as.glyph);
-            l = sk::LookOf(sk::kAsphalt, sk::kRoleNone, sk::kLatched);
-            CHECK(l.plate == as.latched && l.glyph == as.glyphLatched);
-            l = sk::LookOf(sk::kConcrete, sk::kRoleNone, sk::kNormal);
-            CHECK(l.plate == co.plate && l.glyph == co.glyph);
-            l = sk::LookOf(sk::kConcrete, sk::kRoleNone, sk::kPressed);
-            CHECK(l.plate == co.pressed);
-            l = sk::LookOf(sk::kConcrete, sk::kRoleNone, sk::kLatched);
-            CHECK(l.plate == co.latched && l.glyph == co.glyphLatched);
-            // The roles are the same on both skins; latched is the palette's.
-            for (int skin : {int(sk::kAsphalt), int(sk::kConcrete)}) {
-              l = sk::LookOf(skin, sk::kRoleMain, sk::kNormal);
-              CHECK(l.plate == 0xC97A2B && l.glyph == 0x141414);
-              l = sk::LookOf(skin, sk::kRoleMain, sk::kPressed);
-              CHECK(l.plate == 0xE09544 && l.glyph == 0x141414);
-              l = sk::LookOf(skin, sk::kRoleFaceA, sk::kNormal);
-              CHECK(l.plate == 0x5F8F52 && l.glyph == 0xF1F1EA);
-              l = sk::LookOf(skin, sk::kRoleFaceB, sk::kPressed);
-              CHECK(l.plate == 0xC2605A);
-              l = sk::LookOf(skin, sk::kRoleFaceX, sk::kNormal);
-              CHECK(l.plate == 0x4F7898);
-              l = sk::LookOf(skin, sk::kRoleFaceY, sk::kNormal);
-              CHECK(l.plate == 0xCFAF3A && l.glyph == 0x141414);
-              l = sk::LookOf(skin, sk::kRoleFaceY, sk::kLatched);
-              CHECK(l.plate == sk::PaletteOf(skin).latched && l.glyph == sk::PaletteOf(skin).glyphLatched);
-            }
-            // A stick: its own plate and the ring colour, in any state.
-            for (sk::State s : {sk::kNormal, sk::kPressed, sk::kLatched}) {
-              l = sk::LookOf(sk::kAsphalt, sk::kRoleStick, s);
-              CHECK(l.plate == as.stickPlate && l.glyph == as.ring);
-              l = sk::LookOf(sk::kConcrete, sk::kRoleStick, s);
-              CHECK(l.plate == co.stickPlate && l.glyph == co.ring);
-            }
-            // The colours are not the same across skins (a plate is dark on one and light on the other).
-            CHECK(as.plate != co.plate && as.glyph != co.glyph);
-            // Never past 0xFFFFFF (no alpha byte smuggled in).
-            for (const sk::Palette* p : {&as, &co}) CHECK(p->plate <= 0xFFFFFF && p->pressed <= 0xFFFFFF && p->ring <= 0xFFFFFF);
-          }
-
-          static void TestIcons() {
-            CHECK(std::string(sk::IconOf(Make("Fire"), false)) == "fire");
-            CHECK(std::string(sk::IconOf(Make("Hand brake"), false)) == "handbrake");
-            CHECK(std::string(sk::IconOf(Make("Look back"), false)) == "lookback");
-            CHECK(std::string(sk::IconOf(Make("Back"), false)) == "back");
-            CHECK(std::string(sk::IconOf(Make("Back", kPad, SDL_GAMEPAD_BUTTON_BACK), true)) == "view");  // the same word, the other layout
-            CHECK(std::string(sk::IconOf(Make("LT", kPad, kLeftTrigger), true)) == "pad_lt");
-            CHECK(std::string(sk::IconOf(Make("\xE2\x96\xB2", kPad, SDL_GAMEPAD_BUTTON_DPAD_UP), true)) == "dpad_up");
-            CHECK(std::string(sk::IconOf(Make("\xE2\x97\x80", kPad, SDL_GAMEPAD_BUTTON_DPAD_LEFT), true)) == "dpad_left");
-            // A label of the other layout has no icon here.
-            CHECK(sk::IconOf(Make("LT", kPad, kLeftTrigger), false) == nullptr);
-            CHECK(sk::IconOf(Make("Fire"), true) == nullptr);
-            // A name of the player's own: no icon, it keeps its words. Case and spaces matter.
-            CHECK(sk::IconOf(Make("Dance"), false) == nullptr);
-            CHECK(sk::IconOf(Make("fire"), false) == nullptr);
-            CHECK(sk::IconOf(Make("Fire "), false) == nullptr);
-            CHECK(sk::IconOf(Make(""), false) == nullptr);
-            // A stick is a stick, whatever it is called, in either mode.
-            CHECK(std::string(sk::IconOf(Make("L", kPad, kLeftStick), true)) == "stick");
-            CHECK(std::string(sk::IconOf(Make("Look", kPad, kRightStick), true)) == "stick");
-            // No table has the same label twice, and no label an empty icon.
-            std::set<std::string> seen;
-            for (const sk::LabelIcon& e : sk::kKeyboardMouseIcons) CHECK(seen.insert(e.label).second && *e.icon);
-            seen.clear();
-            for (const sk::LabelIcon& e : sk::kXbox360Icons) CHECK(seen.insert(e.label).second && *e.icon);
-          }
-
-          // Every button the app starts with: its icon (or, for a stick, the stick) and its role.
-          static void TestDefaultLayouts() {
-            for (bool km : {true, false}) {
-              const Layouts l = DefaultLayouts(km);
-              int main_flags = 0, faces = 0, sticks = 0;
-              for (int c = 0; c < kContextCount; c++) {
-                for (const Button& b : l.ctx[c]) {
-                  CHECK(sk::IconOf(b, !km) != nullptr);  // every default button has an icon
-                  const sk::Role r = sk::RoleOf(b, !km);
-                  main_flags += r == sk::kRoleMain;
-                  faces += r >= sk::kRoleFaceA && r <= sk::kRoleFaceY;
-                  sticks += r == sk::kRoleStick;
-                  CHECK(!km || (r == sk::kRoleNone || r == sk::kRoleMain));
-                  CHECK(km || r != sk::kRoleMain);
-                }
-              }
-              if (km) CHECK(main_flags == 2 + 2 + 1 && faces == 0 && sticks == 0);   // Fire, Aim; Gas, Brake; Accept
-              else CHECK(main_flags == 0 && faces == 4 * 3 && sticks == 2 * 3);      // A B X Y and L, R in all three contexts
-            }
-          }
-
-          static void TestGeometry() {
-            CHECK(std::string(sk::PlateOf(kCircle)) == "circle_base" && std::string(sk::PlateOf(kSquare)) == "square_base");
-            CHECK(std::string(sk::PlateOf(kWide)) == "wide_base" && std::string(sk::PlateOf(kTall)) == "tall_base");
-            CHECK(std::string(sk::PlateOf(-1)) == "circle_base" && std::string(sk::PlateOf(kShapeCount)) == "circle_base");
-            // 64 pt plates: the corner is 44/192 of the side, as the pack says.
-            CHECK(std::abs(44.0 / 192.0 * 64.0 - sk::kCapInset) < 0.05);
-            CHECK(sk::CornerRadius(kCircle, 64, 64) == 32);
-            CHECK(sk::CornerRadius(kSquare, 64, 64) == sk::kCapInset);
-            CHECK(sk::CornerRadius(kWide, 128, 64) == sk::kCapInset);
-            CHECK(sk::CornerRadius(kTall, 64, 128) == sk::kCapInset);
-            CHECK(sk::CornerRadius(kSquare, 20, 20) == 10);   // never more than half
-            CHECK(sk::CornerRadius(kCircle, 128, 64) == 32);
-            CHECK(sk::IconSide(64, 64) == 48 && sk::IconSide(128, 64) == 48 && sk::IconSide(64, 128) == 48);
-            CHECK(std::abs(sk::StickDotSide(64, 64) - 11.0) < 1e-9);  // 22/96 of 48
-            CHECK(sk::CanSkin(64, 64) && sk::CanSkin(128, 64) && sk::CanSkin(32, 32) && !sk::CanSkin(31, 64) && !sk::CanSkin(64, 20));
-            CHECK(sk::PickScale(1) == 2 && sk::PickScale(2) == 2 && sk::PickScale(3) == 3 && sk::PickScale(2.75) == 3);
-            CHECK(sk::FileName("fire", 3) == "fire@3x.png" && sk::FileName("circle_base", 2) == "circle_base@2x.png");
-            // The smallest buttons the app draws (radius 16 pt: RadiusPts' floor) can still wear a plate.
-            float hw, hh;
-            HalfSize(kSquare, 16, &hw, &hh);
-            CHECK(sk::CanSkin(2 * hw, 2 * hh));
-          }
-
-          // ---- The pack's description ----
-
-          static std::string Slurp(const char* path) {
-            std::ifstream f(path, std::ios::binary);
-            std::ostringstream s;
-            s << f.rdbuf();
-            return s.str();
-          }
-
-          // The text of the {...} object after "key": (nested objects included), or "" when there is none.
-          static std::string Object(const std::string& j, const std::string& key, size_t from = 0) {
-            const size_t k = j.find("\"" + key + "\"", from);
-            if (k == std::string::npos) return "";
-            const size_t open = j.find('{', k);
-            if (open == std::string::npos) return "";
-            int depth = 0;
-            for (size_t i = open; i < j.size(); i++) {
-              if (j[i] == '{') depth++;
-              if (j[i] == '}' && --depth == 0) return j.substr(open, i - open + 1);
-            }
-            return "";
-          }
-
-          // The "key": "value" pairs of a flat object.
-          static std::vector<std::pair<std::string, std::string>> Pairs(const std::string& obj) {
-            std::vector<std::pair<std::string, std::string>> v;
-            size_t i = 0;
-            auto next = [&](std::string* out) {
-              const size_t a = obj.find('"', i);
-              if (a == std::string::npos) return false;
-              const size_t b = obj.find('"', a + 1);
-              if (b == std::string::npos) return false;
-              *out = obj.substr(a + 1, b - a - 1);
-              i = b + 1;
-              return true;
-            };
-            std::string k, val;
-            while (next(&k) && next(&val)) v.push_back({k, val});
-            return v;
-          }
-
-          static std::string Hex(unsigned c) {
-            char b[16];
-            std::snprintf(b, sizeof b, "#%06X", c);
-            return b;
-          }
-
-          static std::string Field(const std::string& obj, const char* key) {
-            for (const auto& kv : Pairs(obj))
-              if (kv.first == key) return kv.second;
-            return "(missing)";
-          }
-
-          static void TestAgainstJson(const std::string& j) {
-            CHECK(!j.empty());
-            struct P { const char* name; const sk::Palette* p; };
-            for (const P& e : {P{"asphalt", &sk::kAsphaltPalette}, P{"concrete", &sk::kConcretePalette}}) {
-              const std::string o = Object(j, e.name, j.find("\"palettes\""));
-              CHECK(!o.empty());
-              CHECK(Field(o, "plate") == Hex(e.p->plate));
-              CHECK(Field(o, "pressed") == Hex(e.p->pressed));
-              CHECK(Field(o, "latched") == Hex(e.p->latched));
-              CHECK(Field(o, "glyph") == Hex(e.p->glyph));
-              CHECK(Field(o, "glyphLatched") == Hex(e.p->glyphLatched));
-              CHECK(Field(o, "stickPlate") == Hex(e.p->stickPlate));
-              CHECK(Field(o, "ring") == Hex(e.p->ring));
-            }
-            const size_t roles = j.find("\"roles\"");
-            struct R { const char* name; sk::Role role; };
-            for (const R& e : {R{"main", sk::kRoleMain}, R{"faceA", sk::kRoleFaceA}, R{"faceB", sk::kRoleFaceB}, R{"faceX", sk::kRoleFaceX},
-                               R{"faceY", sk::kRoleFaceY}}) {
-              const std::string o = Object(j, e.name, roles);
-              CHECK(!o.empty());
-              CHECK(Field(o, "plate") == Hex(sk::ColorsOfRole(e.role).plate));
-              CHECK(Field(o, "pressed") == Hex(sk::ColorsOfRole(e.role).pressed));
-              CHECK(Field(o, "glyph") == Hex(sk::ColorsOfRole(e.role).glyph));
-            }
-            // The label-to-icon maps: the same pairs, both ways.
-            auto same = [&](const char* name, const sk::LabelIcon* table, size_t n) {
-              const auto pairs = Pairs(Object(j, name));
-              CHECK(pairs.size() == n && n > 0);
-              for (const auto& kv : pairs) {
-                const char* want = nullptr;
-                for (size_t i = 0; i < n; i++)
-                  if (kv.first == table[i].label) want = table[i].icon;
-                CHECK(want && kv.second == want);
-              }
-            };
-            same("keyboardMouseLabels", sk::kKeyboardMouseIcons, sizeof sk::kKeyboardMouseIcons / sizeof sk::kKeyboardMouseIcons[0]);
-            same("xbox360Labels", sk::kXbox360Icons, sizeof sk::kXbox360Icons / sizeof sk::kXbox360Icons[0]);
-            // The face roles by label.
-            const auto xr = Pairs(Object(j, "xbox360Roles"));
-            CHECK(xr.size() == 4);
-            for (const auto& kv : xr) {
-              const sk::Role want = kv.second == "faceA" ? sk::kRoleFaceA : kv.second == "faceB" ? sk::kRoleFaceB
-                                  : kv.second == "faceX" ? sk::kRoleFaceX : kv.second == "faceY" ? sk::kRoleFaceY : sk::kRoleNone;
-              CHECK(want != sk::kRoleNone && sk::RoleOf(Make(kv.first.c_str(), kPad, SDL_GAMEPAD_BUTTON_SOUTH), true) == want);
-            }
-            // The geometry the pack states.
-            CHECK(j.find("\"square\": 14.7") != std::string::npos);
-            CHECK(j.find("\"selectedInEditor\": \"yellow border #D9B93E") != std::string::npos);
-          }
-
-          static bool Exists(const std::string& path) { return std::ifstream(path).good(); }
-
-          static void TestAgainstArtwork(const std::string& dir) {
-            std::set<std::string> used;
-            for (const sk::LabelIcon& e : sk::kKeyboardMouseIcons) used.insert(e.icon);
-            for (const sk::LabelIcon& e : sk::kXbox360Icons) used.insert(e.icon);
-            used.insert("stick");
-            for (const std::string& icon : used) CHECK(Exists(dir + "/" + icon + ".svg"));
-            for (int s = 0; s < kShapeCount; s++) CHECK(Exists(dir + "/" + sk::PlateOf(s) + ".svg"));
-            std::printf("artwork: %zu icons used, %d plates\n", used.size(), int(kShapeCount));
-          }
-
-          int main(int argc, char** argv) {
-            TestChoice();
-            TestRoles();
-            TestState();
-            TestLook();
-            TestIcons();
-            TestDefaultLayouts();
-            TestGeometry();
-            if (argc > 1) TestAgainstJson(Slurp(argv[1]));
-            if (argc > 2) TestAgainstArtwork(argv[2]);
-            std::printf("%d checks, %d failed\n", g_run, g_fail);
-            return g_fail ? 1 : 0;
-          }
-          IB_TEST5_END
-          clang++ -std=c++20 -Isrc -I"$(brew --prefix sdl3)/include" "$RUNNER_TEMP/touch_tests/touch_skin_test.cpp" -o "$RUNNER_TEMP/touch_tests/touch_skin_run"
-          # (with the pack's json and SVG: the tables in the code against them, and every icon they name against the files)
-          "$RUNNER_TEMP/touch_tests/touch_skin_run" "$RUNNER_TEMP/skins_svg/skins.json" "$RUNNER_TEMP/skins_svg"
 
       - name: Lifter (Mac build, first pass)
         working-directory: lpm
@@ -4749,13 +4213,6 @@ jobs:
               --errors --warnings
             /usr/libexec/PlistBuddy -c "Merge $ic/partial.plist" "$app/Info.plist"
             cp out/icons/icon1024.png "$app/LauncherLogo.png"
-          fi
-          # button skins (the touch controls' plates and icons, rendered by the "Button skins" step): inside the app,
-          # before it is signed, so they are part of its signature. Absent when the touch controls are off.
-          if [ -d out/skins ]; then
-            mkdir -p "$app/Skins"
-            cp out/skins/*.png "$app/Skins/"
-            ls "$app/Skins" | wc -l
           fi
           # ad-hoc signature only; LiveContainer re-signs on its own
           for d in "$app"/Frameworks/*.dylib; do codesign --force --sign - "$d"; done
