@@ -28,10 +28,6 @@ on:
       ref:
         description: "Upstream commit of Awis13/liberty-pro-max (default: the one the input bridge was checked against)"
         default: ea436ae404d9a4ea5cee10af29c562ba33b5a751
-      probe_memory_api:
-        description: "PROBE ONLY: print how the pinned sources read game memory and the mouse, then stop the run on purpose (no build)"
-        type: boolean
-        default: false
       input_bridge:
         description: "Editable touch controls (Input bridge: keyboard + mouse; Classic: Xbox 360 gamepad), and touch settings; untick for the stock controls"
         type: boolean
@@ -134,34 +130,6 @@ jobs:
           grep -c 'sc.reactiveMaskTextureUsage' "$f"
           sed -i '' 's/sc\.reactiveMaskTextureUsage/sc.reactiveTextureUsage/' "$f"
           ! grep -n 'reactiveMaskTextureUsage' "$f"
-
-      - name: PROBE 2 (read-only) the mouse path and the guest-memory reader
-        if: ${{ inputs.probe_memory_api }}
-        working-directory: lpm
-        run: |
-          # Prints exact line ranges of the pinned sources, never edits. Stops the run on purpose (exit 1).
-          X=vendor/x86recomp/src/runtime
-          show() {  # file from to
-            echo "::group::$1 lines $2-$3"
-            if [ -f "$1" ]; then sed -n "$2,$3p" "$1" | awk -v o=$(( $2 - 1 )) '{print (NR+o) ": " $0}' || true; else echo "(missing: $1)"; fi
-            echo "::endgroup::"
-          }
-          show src/native.h 1 70
-          show $X/guest_memory.h 1 120
-          show src/community_fixes.cpp 335 360
-          show src/community_fixes.cpp 445 458
-          show src/camera_controls.cpp 40 75
-          show src/bench.cpp 100 175
-          show $X/hle/user32_window.cpp 535 625
-          show $X/hle/user32_window.cpp 940 1000
-          show $X/hle/user32_window.cpp 1030 1050
-          show $X/hle/user32_window.cpp 2450 2520
-          echo "::group::dinput8.cpp mouse lines"
-          grep -nE "mouse|Mouse|DIMOFS|lX|lY|GetDeviceState|GetDeviceData" $X/hle/dinput8.cpp | head -70 || true
-          echo "::endgroup::"
-          show $X/hle/dinput8.cpp 104 116
-          echo "::error::PROBE 2 finished. This stop is intentional: read the groups above, then run again with probe_memory_api off."
-          exit 1
 
       - name: Touch controls (keyboard + mouse, Xbox 360) and readout
         if: ${{ inputs.input_bridge }}
@@ -881,6 +849,15 @@ jobs:
             int fingers_ = 0;
           };
 
+          // The swipes that move the mouse (the camera in play, the menus' cursor in a menu): a finger on no button, not on
+          // the keyboard + mouse stick, and not a second one on a stick another holds.
+          inline bool SwipeMovesMouse(int button, bool left, bool idle) { return button < 0 && !left && !idle; }
+
+          // A tap in a menu clicks where the game's cursor is. Warping the cursor to the finger with one relative motion
+          // does not land: the game scales the motion by its own factor (about 0.27 in the calibration, not measured
+          // for other resolutions). Off until the cursor's real position can be read.
+          constexpr bool kTapWarpsPointer = false;
+
           // A point of the view in the game window's space (SDL's: the units SDL_GetWindowSize gives), clamped
           // into 0..w-1 and 0..h-1 like the pointer is. False if a size is not positive.
           struct WindowPoint {
@@ -1304,7 +1281,6 @@ jobs:
               bool analog = false;  // on an on-screen analog stick (a button of the layout)
               bool idle = false;    // a second finger on a stick that another holds: it does nothing at all
               CGPoint start{}, at{}, last{}, grab{};
-              double time = 0;  // (DEBUG: when the finger went down)
             };
             std::unordered_map<void*, Track> _tracks;
             Owners _owners;  // which finger holds each stick
@@ -1317,16 +1293,14 @@ jobs:
             StickKeys _stick;  // keyboard + mouse's stick: which key each direction holds
             TapClassifier _tap;  // menus, keyboard + mouse: a tap is a click where the finger was
             ClickSeq _click;     // the left click of a tap, waiting for its release
-            // DEBUG (tap diagnostics, to be removed): counters and the last tap's numbers, shown in a small label.
-            int _dBegan;  // (one per line: an ivar list takes no initializers)
-            int _dElig;
-            int _dTap;
-            int _dClick;
-            int _dUps;
-            NSString* _dUp;     // the last lift: distance, time, phase
-            NSString* _dClickInfo;  // the last click: view, window, target, pointer
-            UILabel* _dLabel;
-            CFTimeInterval _dAt;
+            UILabel* _dbg;       // DEBUG (calibration): the readout, bottom left
+            int _calHome;        // DEBUG: homing frames left
+            int _calMove;        // DEBUG: the +200,+100 move is due
+            int _dbgClicks;      // DEBUG: taps that clicked
+            int _dbgCal;         // DEBUG: calibrations run
+            int _dbgWinW;        // DEBUG: the game window's size when the last tap clicked
+            int _dbgWinH;
+            CGPoint _dbgAt;      // DEBUG: where the last tap clicked (the window's points)
             int _ctx;  // the layout shown; -1: none yet
             UIView* _ring;
             UIView* _knob;
@@ -1371,6 +1345,14 @@ jobs:
               _ring.hidden = _knob.hidden = YES;
               [self addSubview:_ring];
               [self addSubview:_knob];
+              _dbg = [[UILabel alloc] initWithFrame:CGRectMake(12, 8, 520, 74)];
+              _dbg.numberOfLines = 0;
+              _dbg.font = [UIFont monospacedSystemFontOfSize:11 weight:UIFontWeightRegular];
+              _dbg.textColor = [UIColor colorWithRed:0.35 green:1 blue:0.35 alpha:1];
+              _dbg.backgroundColor = [UIColor colorWithWhite:0 alpha:0.55];
+              _dbg.userInteractionEnabled = NO;
+              [self addSubview:_dbg];
+              [self dbgText];
               if (g_s.haptics) {
                 _haptic = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight];
                 [_haptic prepare];
@@ -1557,7 +1539,6 @@ jobs:
               const CGPoint p = [touch locationInView:self];
               Track t;
               t.start = t.at = t.last = p;
-              t.time = touch.timestamp;
               const CGRect play = [self playRect];
               t.button = HitTest([self curLayout], float(p.x - play.origin.x), float(p.y - play.origin.y), float(play.size.width), float(play.size.height), g_s.size);
               if (_edit) {
@@ -1591,10 +1572,7 @@ jobs:
                 t.left = false;
                 t.idle = true;
               }
-              const bool eligible = !g_s.pad && _ctx == kMenu && t.button < 0 && !t.idle;
-              _dBegan++;
-              if (eligible) _dElig++;
-              _tap.Down((__bridge void*)touch, float(p.x), float(p.y), touch.timestamp, eligible);
+              _tap.Down((__bridge void*)touch, float(p.x), float(p.y), touch.timestamp, !g_s.pad && _ctx == kMenu && t.button < 0 && !t.idle);
               _tracks[(__bridge void*)touch] = t;
               if (t.analog) {
                 if (_haptic) [_haptic impactOccurred];
@@ -1735,9 +1713,6 @@ jobs:
               // A cancelled touch (the system took it) is never a tap; a lift is one if it stayed put and was quick.
               const CGPoint lift = [touch locationInView:self];
               const bool tap = _tap.Up((__bridge void*)touch, float(lift.x), float(lift.y), touch.timestamp) && touch.phase == UITouchPhaseEnded;
-              _dUps++;
-              _dUp = [NSString stringWithFormat:@"up d=%.0f dt=%.0fms ph=%d btn=%d idle=%d tap=%d", std::hypot(lift.x - t.start.x, lift.y - t.start.y), (touch.timestamp - t.time) * 1000, int(touch.phase), t.button, int(t.idle), int(tap)];
-              if (tap) _dTap++;
               if (tap && !g_s.pad && _ctx == kMenu && t.button < 0 && !t.idle) [self clickAt:lift];
               if (t.analog) {
                 [self releaseAnalog:t.button];
@@ -1760,7 +1735,20 @@ jobs:
           // A tap in a menu: the pointer goes where the finger was (one motion event) and the left button clicks there.
           // The view's points are taken as the game window's (SDL_GetWindowSize is in points too, like ClampPointer
           // uses): the overlay covers the window, so a point maps by the ratio of the two sizes.
+          // DEBUG (calibration): what the game's arrow should do, and the counters.
+          - (void)dbgText {
+            _dbg.text = [NSString stringWithFormat:@"TAPDBG cal %d clicks %d ctx %d pad %d\nlast click at %.0f,%.0f  win %dx%d  ptr model %.0f,%.0f\nTAP THIS BOX: the game's arrow homes to the top-left,\nthen moves +200,+100 points. Where does it stop?",
+                _dbgCal, _dbgClicks, _ctx, int(g_s.pad), _dbgAt.x, _dbgAt.y, _dbgWinW, _dbgWinH, g_pointerX, g_pointerY];
+          }
+
           - (void)clickAt:(CGPoint)p {
+            if (CGRectContainsPoint(CGRectInset(_dbg.frame, -8, -8), p)) {  // DEBUG: a tap on the readout runs the calibration
+              _calHome = 8;
+              _calMove = 0;
+              _dbgCal++;
+              [self dbgText];
+              return;
+            }
             SDL_Window* win = GameWindow();
             int w = 0, h = 0;
             if (win) SDL_GetWindowSize(win, &w, &h);
@@ -1773,39 +1761,24 @@ jobs:
               _click.Clear();
             }
             ClampPointer();
-            const float fromX = g_pointerX, fromY = g_pointerY;
-            PushMouseMove(to.x - g_pointerX, to.y - g_pointerY);  // (x, y: the target; xrel, yrel: how far it moved)
+            // The menus' cursor is moved by the swipes. A tap clicks where it is; warping it to the finger (target minus our
+            // own pointer model) does not land: the game's cursor moved about 0.27 of that in the calibration, and by a
+            // factor nobody has measured for every resolution. kTapWarpsPointer says if that comes back.
+            if (kTapWarpsPointer) PushMouseMove(to.x - g_pointerX, to.y - g_pointerY);  // (x, y: the target; xrel, yrel: how far it moved)
             [self fire:left down:true];
-            _dClick++;
-            _dClickInfo = [NSString stringWithFormat:@"view %.0fx%.0f win %dx%d\nat %.0f,%.0f -> %.0f,%.0f\nptr %.0f,%.0f -> %.0f,%.0f", size.width, size.height, w, h, p.x, p.y, to.x, to.y, fromX, fromY, g_pointerX, g_pointerY];
             _click.Pressed(CACurrentMediaTime());
-          }
-
-          // DEBUG: the tap numbers, in a label of its own (not the readout: that one is off unless a setting is on).
-          - (void)updateDebug {
-            const CFTimeInterval now = CACurrentMediaTime();
-            if (_dLabel && now - _dAt < 0.2) return;
-            _dAt = now;
-            if (!_dLabel) {
-              _dLabel = [UILabel new];
-              _dLabel.numberOfLines = 0;
-              _dLabel.userInteractionEnabled = NO;
-              _dLabel.backgroundColor = [UIColor colorWithWhite:0 alpha:0.6];
-              _dLabel.textColor = UIColor.greenColor;
-              _dLabel.font = [UIFont monospacedDigitSystemFontOfSize:10 weight:UIFontWeightRegular];
-              [self addSubview:_dLabel];
-            }
-            NSString* text = [NSString stringWithFormat:@"TAPDBG ctx=%d(menu=%d) pad=%d g_ctx=%d edit=%d\nbegan=%d elig=%d ups=%d tap=%d click=%d pend=%d\n%@\n%@", _ctx, int(kMenu), int(g_s.pad), g_context.load(), int(_edit), _dBegan, _dElig, _dUps, _dTap, _dClick, int(_click.Pending()), _dUp ?: @"up: -", _dClickInfo ?: @"click: -"];
-            _dLabel.text = text;
-            const CGSize fit = [_dLabel sizeThatFits:CGSizeMake(self.bounds.size.width * 0.6, 200)];
-            _dLabel.frame = CGRectMake(self.safeAreaInsets.left + 4, self.bounds.size.height - fit.height - 4, fit.width, fit.height);
-            [self bringSubviewToFront:_dLabel];
+            _dbgClicks++;
+            _dbgAt = CGPointMake(to.x, to.y);
+            _dbgWinW = w;
+            _dbgWinH = h;
+            [self dbgText];
           }
 
           // Each frame: the right layout for the moment, and, in keyboard + mouse, the camera: the distance
           // the swipes went since the last frame, as mouse motion.
           - (void)tick {
             const int before = _ctx;
+            _dbg.frame = CGRectMake(12, self.bounds.size.height - 82, 520, 74);  // DEBUG: bottom left
             const int want = _edit ? _editCtx : g_context.load();
             if (_ctx < 0 || _edit) {
               if (want != _ctx || !CGRectEqualToRect(_laidOutPlay, [self playRect])) [self showLayout:want];
@@ -1817,18 +1790,27 @@ jobs:
                 else [self switchTo:want];
               }
             }
-            [self updateDebug];
             // Menus, keyboard + mouse: the click of a tap lets go after its hold (a drained one is a no-op: Fire checks the Bus).
             if (_ctx != kMenu || g_s.pad) _tap.Drop();
             if (_click.Frame(CACurrentMediaTime())) [self fire:Bind{kMouse, SDL_BUTTON_LEFT} down:false];
+            // DEBUG (calibration): eight frames of a huge move up and left (the pointer clamps at the corner), then one move of +200,+100.
+            if (_calHome > 0) {
+              PushMouseMove(-8000, -8000);
+              if (--_calHome == 0) _calMove = 1;
+            } else if (_calMove) {
+              _calMove = 0;
+              PushMouseMove(200, 100);
+              [self dbgText];
+            }
             if (_edit) return;
             // The screen changed with a finger on the stick (play <-> a menu): its keys are the other set's now.
             if (before >= 0 && _ctx != before) [self refreshStick];
-            // The camera, from the swipes: the mouse, in keyboard + mouse. (Xbox 360 has its right stick.)
-            if (g_s.pad || _ctx == kMenu) return;
+            // The swipes: the mouse, in keyboard + mouse: the camera in play, the menus' cursor in a menu (the map too),
+            // at the same speed. (Xbox 360 has its right stick.)
+            if (g_s.pad) return;
             CGFloat dx = 0, dy = 0;
             for (auto& [key, t] : _tracks) {
-              if (t.button >= 0 || t.left || t.idle) continue;
+              if (!SwipeMovesMouse(t.button, t.left, t.idle)) continue;
               dx += t.at.x - t.last.x;
               dy += t.at.y - t.last.y;
               t.last = t.at;
@@ -3869,6 +3851,16 @@ jobs:
             }
           }
 
+          // Menus: a swipe moves the cursor like the camera; a tap does not warp it.
+          static void TestMenuSwipe() {
+            CHECK(SwipeMovesMouse(-1, false, false));   // a finger on no button, in the right half
+            CHECK(!SwipeMovesMouse(3, false, false));   // on a button
+            CHECK(!SwipeMovesMouse(-1, true, false));   // the keyboard + mouse stick (left half)
+            CHECK(!SwipeMovesMouse(-1, false, true));   // a second finger on a stick another holds
+            CHECK(!SwipeMovesMouse(0, true, true));
+            CHECK(!kTapWarpsPointer);
+          }
+
           // The three together, for a tap the way touch_ios.mm runs it.
           static void TestTapFlow() {
             const Bind left{kMouse, SDL_BUTTON_LEFT};
@@ -3919,6 +3911,7 @@ jobs:
             TestMapViewToWindow();
             TestClickSeq();
             TestTapFlow();
+            TestMenuSwipe();
             std::printf("%d checks, %d failed\n", g_run, g_fail);
             return g_fail ? 1 : 0;
           }
