@@ -26,8 +26,8 @@ on:
   workflow_dispatch:
     inputs:
       ref:
-        description: "Upstream commit of Awis13/liberty-pro-max (default: the one the input bridge was checked against)"
-        default: ea436ae404d9a4ea5cee10af29c562ba33b5a751
+        description: "Upstream commit of Awis13/liberty-pro-max (default: v0.7.0-beta; ea436ae404d9a4ea5cee10af29c562ba33b5a751 is the previous one, for a rollback)"
+        default: b515cade449b93d44f098a3db8e2619063ad6d2b
       input_bridge:
         description: "Editable touch controls (Input bridge: keyboard + mouse; Classic: Xbox 360 gamepad), and touch settings; untick for the stock controls"
         type: boolean
@@ -145,7 +145,16 @@ jobs:
           # Refuses to run if upstream changed the two files it replaces or edits: use the
           # default "ref" (the commit this was written against), or untick "input_bridge".
           echo "43980d6a5aaa3ea91872c4d6b621e5d361bf544c9cef2fe9b9f1599bc8c284a0  src/touch_ios.mm" | shasum -a 256 -c -
-          echo "8065fe918dfae0c2c4954111dc83d14f47e1b5ef02ef5a5986423a75932dcd6e  src/launcher_ios.mm" | shasum -a 256 -c -
+          # (launcher_ios.mm: v0.7.0-beta's, or the previous pin ea436ae4's for a rollback)
+          launcher_sha=$(shasum -a 256 src/launcher_ios.mm | cut -d' ' -f1)
+          case "$launcher_sha" in
+            2bcad754f345186799d300410976a651f455341e9ae4527870bc6915370afec9|8065fe918dfae0c2c4954111dc83d14f47e1b5ef02ef5a5986423a75932dcd6e) ;;
+            *)
+              echo "src/launcher_ios.mm ($launcher_sha) is not one this was written against (v0.7.0-beta b515cade, or ea436ae4)."
+              echo "Use one of those as ref, or untick input_bridge."
+              exit 1
+              ;;
+          esac
           cat > src/touch_model.h <<'IB_FILE_END'
           // Touch-control model: the buttons, what each one presses (a gamepad button,
           // a keyboard key or a mouse button), the default layouts, saving and loading,
