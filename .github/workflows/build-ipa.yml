@@ -240,19 +240,19 @@ jobs:
             l.ctx[kOnFoot] = {Def("Fire", 2386, 573, 209, M, SDL_BUTTON_LEFT, true),   Def("Aim", 2058, 308, 165, M, SDL_BUTTON_RIGHT, true),
                               Def("Jump", 2073, 793, 154, K, SDL_SCANCODE_SPACE, false), Def("Run", 2579, 209, 154, K, SDL_SCANCODE_LSHIFT, false),
                               Def("Enter", 2579, 1068, 154, K, Kc('F'), false),         Def("Cover", 2579, 1475, 132, K, Kc('Q'), false),
-                              Def("Reload", 1790, 231, 132, K, Kc('R'), false),         Def("Crouch", 1820, 661, 132, K, Kc('C'), false),
+                              Def("Reload", 1790, 231, 132, K, Kc('R'), false),         Def("Crouch", 1820, 661, 132, K, SDL_SCANCODE_LCTRL, false),
                               Def("Weapon", 1865, 1112, 132, M, kWheelUp, false),       Def("Phone", 2356, 1850, 121, K, SDL_SCANCODE_UP, false),
                               Def("Menu", 2579, 1850, 121, K, SDL_SCANCODE_ESCAPE, false),
                               Def("Map", 130, 1920, 121, K, SDL_SCANCODE_ESCAPE, false)};
             l.ctx[kInVehicle] = {Def("Gas", 2386, 551, 220, K, Kc('W'), true),          Def("Brake", 1991, 319, 193, K, Kc('S'), true),
                                  Def("Hand brake", 2036, 870, 165, K, SDL_SCANCODE_SPACE, false), Def("Exit", 2579, 1068, 154, K, Kc('F'), false),
-                                 Def("Horn", 1641, 308, 143, K, Kc('E'), false),        Def("Look back", 1619, 727, 132, K, Kc('C'), false),
+                                 Def("Horn", 1641, 308, 143, K, Kc('G'), false),        Def("Look back", 1619, 727, 132, K, Kc('C'), false),
                                  Def("Radio", 1716, 1123, 132, M, kWheelUp, false),     Def("Camera", 2579, 1475, 143, K, Kc('V'), false),
                                  Def("Phone", 2356, 1850, 121, K, SDL_SCANCODE_UP, false), Def("Menu", 2579, 1850, 121, K, SDL_SCANCODE_ESCAPE, false),
                                  Def("Map", 130, 1920, 121, K, SDL_SCANCODE_ESCAPE, false)};
             // The menu: the same places as before, the small ones as large as the others so a picture can be read on them.
             l.ctx[kMenu] = {Def("Accept", 2430, 400, 135, K, SDL_SCANCODE_RETURN, true), Def("Back", 2110, 280, 121, K, SDL_SCANCODE_BACKSPACE, false),
-                            Def("Prev", 1830, 160, 121, K, Kc('Q'), false),              Def("Next", 2110, 560, 121, K, Kc('E'), false),
+                            Def("Prev", 1830, 160, 121, K, Kc('A'), false),              Def("Next", 2110, 560, 121, K, Kc('D'), false),
                             Def("Menu", 2579, 1850, 121, K, SDL_SCANCODE_ESCAPE, false)};
             return l;
           }
@@ -3220,10 +3220,15 @@ jobs:
               {"Prev", "hud_left"},    {"Next", "hud_right"},
           };
 
-          // The picture of a button, or nullptr (it is drawn the way it always was): by its name, so a button the player
-          // renamed, or added, keeps the Classic look. A stick never has one.
+          // The picture of a button, or nullptr (it is drawn the way it always was): by its known label. Enter/Exit
+          // additionally require the F vehicle-action bind, so a custom keyboard Enter button remains text-only.
+          // A stick never has a picture.
           inline const char* ArtOf(const Button& b) {
             if (AnalogOf(b.bind) || b.bind.kind == kPad) return nullptr;  // (the Xbox 360 buttons Back and Start share names)
+            // The door artwork is reserved for the default vehicle action (F). A custom
+            // button named "Enter" bound to the keyboard Enter key stays text-only.
+            if ((b.label == "Enter" || b.label == "Exit") &&
+                (b.bind.kind != kKey || b.bind.code != Kc('F'))) return nullptr;
             for (const LabelArt& e : kArt)
               if (std::string_view(b.label) == e.label) return e.file;
             return nullptr;
@@ -5469,14 +5474,14 @@ jobs:
                 {"Fire", "shoot", kMouse, SDL_BUTTON_LEFT, true},      {"Aim", "hud_lockon", kMouse, SDL_BUTTON_RIGHT, true},
                 {"Jump", "jump", kKey, SDL_SCANCODE_SPACE, false},     {"Run", "sprint", kKey, SDL_SCANCODE_LSHIFT, false},
                 {"Enter", "enterandexit", kKey, Kc('F'), false},       {"Cover", "cover", kKey, Kc('Q'), false},
-                {"Reload", "reload", kKey, Kc('R'), false},            {"Crouch", "crouch", kKey, Kc('C'), false},
+                {"Reload", "reload", kKey, Kc('R'), false},            {"Crouch", "crouch", kKey, SDL_SCANCODE_LCTRL, false},
                 {"Weapon", "weapon", kMouse, kWheelUp, false},         {"Phone", "phone", kKey, SDL_SCANCODE_UP, false},
                 {"Menu", "menu", kKey, SDL_SCANCODE_ESCAPE, false},    {"Map", "map", kKey, SDL_SCANCODE_ESCAPE, false},
             };
             const Expect car[] = {
                 {"Gas", "accelerate", kKey, Kc('W'), true},            {"Brake", "brake", kKey, Kc('S'), true},
                 {"Hand brake", "handbrake", kKey, SDL_SCANCODE_SPACE, false}, {"Exit", "enterandexit", kKey, Kc('F'), false},
-                {"Horn", "horn", kKey, Kc('E'), false},                {"Look back", "lookback", kKey, Kc('C'), false},
+                {"Horn", "horn", kKey, Kc('G'), false},                {"Look back", "lookback", kKey, Kc('C'), false},
                 {"Radio", "radio", kMouse, kWheelUp, false},           {"Camera", "cam-toggle", kKey, Kc('V'), false},
                 {"Phone", "phone", kKey, SDL_SCANCODE_UP, false},      {"Menu", "menu", kKey, SDL_SCANCODE_ESCAPE, false},
                 {"Map", "map", kKey, SDL_SCANCODE_ESCAPE, false},
@@ -5484,7 +5489,7 @@ jobs:
             // The menu: what each button presses is what it pressed before this work.
             const Expect menu[] = {
                 {"Accept", "accept", kKey, SDL_SCANCODE_RETURN, true}, {"Back", "back", kKey, SDL_SCANCODE_BACKSPACE, false},
-                {"Prev", "hud_left", kKey, Kc('Q'), false},            {"Next", "hud_right", kKey, Kc('E'), false},
+                {"Prev", "hud_left", kKey, Kc('A'), false},            {"Next", "hud_right", kKey, Kc('D'), false},
                 {"Menu", "menu", kKey, SDL_SCANCODE_ESCAPE, false},
             };
             CHECK(km.ctx[kOnFoot].size() == 12 && km.ctx[kInVehicle].size() == 11 && km.ctx[kMenu].size() == 5);
@@ -5530,6 +5535,12 @@ jobs:
             CHECK(!kmart::ArtOf(b));
             b.label = "fire";
             CHECK(!kmart::ArtOf(b));  // (names are exact)
+            // Adding a button and binding it to the keyboard Enter key must show the word,
+            // not reuse the vehicle-door artwork reserved for the default F action.
+            Button customEnter;
+            customEnter.label = "Enter";
+            customEnter.bind = {kKey, SDL_SCANCODE_RETURN};
+            CHECK(!kmart::ArtOf(customEnter));
             Button stick;
             stick.label = "Fire";
             stick.bind = {kPad, kLeftStick};
